@@ -61,9 +61,12 @@ impl ZoneHandler for KubernetesCrdZoneHandler {
 
         let ctx = self.context.read().await;
 
-        let mut allowed_idx = ctx
-            .get_idx_by_name(query_name)
-            .unwrap()
+        // Return immediately if there are no records for the query_name.
+        let Some(name_idx) = ctx.get_idx_by_name(query_name) else {
+            return LookupControlFlow::Skip;
+        };
+
+        let mut allowed_idx = name_idx
             .iter()
             .copied()
             .filter(|i| {
