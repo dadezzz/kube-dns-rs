@@ -73,6 +73,7 @@ impl BlockerContext {
                 }
 
                 // Give max priority to allow lists, then blocklists.
+                #[allow(clippy::match_same_arms)]
                 match (acc_a.2, acc_b.2) {
                     (None, None) => acc_a, // Just re-use one of the 2, don't care which.
                     (None, Some(_)) | (Some(ListType::Block), Some(ListType::Allow)) => acc_b,

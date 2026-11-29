@@ -20,12 +20,28 @@ impl KubernetesCrdWatcher {
             watcher(api, watcher::Config::default())
                 .for_each(async |event| {
                     let res = match event {
-                        Ok(watcher::Event::InitApply(cr) | watcher::Event::Apply(cr)) => {
-                            ctx.write().await.add_entry(&cr)
+                        Ok(watcher::Event::Init) => {
+                            ctx.write().await.clear();
+                            Ok(())
                         }
-                        Ok(watcher::Event::Delete(cr)) => ctx.write().await.remove_entry(&cr),
+                        Ok(watcher::Event::InitApply(cr)) => ctx.write().await.add_entry(&cr),
+                        Ok(watcher::Event::InitDone) => {
+                            ctx.write().await.rebuild_indexes();
+                            Ok(())
+                        }
+                        Ok(watcher::Event::Apply(cr)) => {
+                            let mut ctx = ctx.write().await;
+                            let res = ctx.add_entry(&cr);
+                            ctx.rebuild_indexes();
+                            res
+                        }
+                        Ok(watcher::Event::Delete(cr)) => {
+                            let mut ctx = ctx.write().await;
+                            let res = ctx.remove_entry(&cr);
+                            ctx.rebuild_indexes();
+                            res
+                        }
                         Err(e) => Err(KubernetesCrdError::K8SError(e)),
-                        _ => Ok(()),
                     };
 
                     if let Err(e) = res {

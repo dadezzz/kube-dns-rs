@@ -126,7 +126,7 @@ fn parse_list_line(line: &[u8]) -> Result<Option<Name>, Error> {
 
     match Name::from_str(line) {
         Ok(name) => Ok(Some(name.to_lowercase())),
-        Err(e) => return Err(Error::NameParse(e)),
+        Err(e) => Err(Error::NameParse(e)),
     }
 }
 

@@ -2,7 +2,7 @@ use std::{borrow::Cow, net::IpAddr, sync::Arc};
 
 use hickory_server::{
     dnssec::NxProofKind,
-    proto::rr::{self, LowerName, RecordSet, RecordType, TSigResponseContext},
+    proto::rr::{self, LowerName, RecordSet, RecordType},
     server::{Request, RequestInfo},
     zone_handler::{
         AuthLookup, AxfrPolicy, LookupControlFlow, LookupOptions, Nsec3QueryInfo, ZoneHandler,
@@ -174,11 +174,12 @@ impl ZoneHandler for KubernetesSvcZoneHandler {
                 let soa_rdata = rr::RData::SOA(rr::rdata::SOA::new(
                     mname,
                     rname,
+                    #[allow(clippy::inconsistent_digit_grouping)]
                     2026_08_21_01, // Serial number (YYYYMMDDNN format)
-                    3600,          // Refresh: 1 hour
-                    1800,          // Retry: 30 minutes
-                    604_800,       // Expire: 1 week
-                    300,           // Minimum / Negative Caching TTL: 5 minutes (300s)
+                    3600,    // Refresh: 1 hour
+                    1800,    // Retry: 30 minutes
+                    604_800, // Expire: 1 week
+                    300,     // Minimum / Negative Caching TTL: 5 minutes (300s)
                 ));
 
                 let mut rs =
@@ -205,13 +206,9 @@ impl ZoneHandler for KubernetesSvcZoneHandler {
         &self,
         request: &Request,
         lookup_options: LookupOptions,
-    ) -> (LookupControlFlow<AuthLookup>, Option<TSigResponseContext>) {
-        let query = match utils::single_query(request) {
-            Ok(query) => query,
-            Err(response) => return response,
-        };
-
-        let result = self
+    ) -> utils::SearchResult {
+        let query = utils::single_query(request);
+        let lookup = self
             .lookup(query.name(), query.query_type(), None, lookup_options)
             .await;
 
@@ -220,7 +217,7 @@ impl ZoneHandler for KubernetesSvcZoneHandler {
         // `Skip` would let the catalog fall through to the next zone handler,
         // terminating in a SERVFAIL.
         (
-            match result {
+            match lookup {
                 LookupControlFlow::Skip => utils::break_with_nxdomain(),
                 result => result,
             },

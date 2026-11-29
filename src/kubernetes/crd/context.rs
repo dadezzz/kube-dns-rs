@@ -1,24 +1,16 @@
-use std::{
-    collections::{HashMap, HashSet},
-    net::IpAddr,
-};
+use std::collections::{HashMap, HashSet};
 
-use hickory_server::proto::rr::{Name, RecordType};
+use hickory_server::proto::rr::LowerName;
 use kube::ResourceExt;
 use tracing::debug;
 
-use crate::{
-    kubernetes::crd::{DnsRecord, IndexableDnsRecord, KubernetesCrdError},
-    utils::{self, ipnet::IpNet, trie::Trie},
-};
+use crate::kubernetes::crd::{DnsRecord, IndexableDnsRecord, KubernetesCrdError};
 
 #[derive(Default)]
 pub struct KubernetesCrdContext {
     pub entries: Vec<IndexableDnsRecord>,
-    by_rtype: HashMap<RecordType, HashSet<usize>>,
     by_k8s_ref: HashMap<String, usize>,
-    by_net: HashMap<IpNet, HashSet<usize>>,
-    by_labels: Trie<HashSet<usize>>,
+    by_name: HashMap<LowerName, HashSet<usize>>,
 }
 
 impl KubernetesCrdContext {
@@ -32,7 +24,7 @@ impl KubernetesCrdContext {
         }
 
         self.entries.push(indexable);
-        self.rebuild_indexes();
+
         debug!("added new record from CRD {k8s_uid}");
         Ok(())
     }
@@ -42,38 +34,30 @@ impl KubernetesCrdContext {
         let idx = self.get_idx_by_k8s_uid(&k8s_uid);
         if let Some(idx) = idx {
             self.entries.swap_remove(*idx);
-            self.rebuild_indexes();
             debug!("removed record from CRD {k8s_uid}");
         }
         Ok(())
     }
 
-    fn rebuild_indexes(&mut self) {
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.clear_indexes();
+    }
+
+    fn clear_indexes(&mut self) {
         self.by_k8s_ref.clear();
-        self.by_net.clear();
-        self.by_rtype.clear();
-        self.by_labels = Trie::new();
+        self.by_name.clear();
+    }
+
+    pub fn rebuild_indexes(&mut self) {
+        self.clear_indexes();
 
         for (idx, record) in self.entries.iter().enumerate() {
             self.by_k8s_ref.insert(record.k8s_uid.clone(), idx);
-
-            for d in &record.rdata {
-                self.by_rtype.entry(*d.0).or_default().insert(idx);
-            }
-
-            for net in &record.nets {
-                self.by_net.entry(net.to_owned()).or_default().insert(idx);
-            }
-
-            let labels = utils::name_to_path(&record.name);
-
-            if let Some(hash_set) = self.by_labels.get_mut(&labels) {
-                hash_set.insert(idx);
-            } else {
-                let mut hash_set = HashSet::new();
-                hash_set.insert(idx);
-                self.by_labels.insert(&labels, hash_set);
-            }
+            self.by_name
+                .entry(record.name.clone())
+                .or_default()
+                .insert(idx);
         }
     }
 
@@ -83,31 +67,9 @@ impl KubernetesCrdContext {
         self.by_k8s_ref.get(k8s_ref)
     }
 
-    /// Get all the entries that are accessible to client.
-    #[must_use]
-    pub fn get_idx_by_client_ip(&self, client_ip: &IpAddr) -> HashSet<usize> {
-        self.by_net
-            .iter()
-            .filter_map(|(n, i)| {
-                if n.contains_host(client_ip) {
-                    Some(i)
-                } else {
-                    None
-                }
-            })
-            .fold(HashSet::new(), |a, b| a.union(b).copied().collect())
-    }
-
     /// Get all records defined for a specific name.
     #[must_use]
-    pub fn get_idx_by_name(&self, name: &Name) -> HashSet<usize> {
-        let labels = utils::name_to_path(name);
-        self.by_labels.get(&labels).cloned().unwrap_or_default()
-    }
-
-    /// Get all entries for a specific record type.
-    #[must_use]
-    pub fn get_idx_by_rtype(&self, rtype: RecordType) -> HashSet<usize> {
-        self.by_rtype.get(&rtype).cloned().unwrap_or_default()
+    pub fn get_idx_by_name(&self, name: &LowerName) -> Option<&HashSet<usize>> {
+        self.by_name.get(name)
     }
 }

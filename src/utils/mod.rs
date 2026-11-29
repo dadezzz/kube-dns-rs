@@ -18,6 +18,8 @@ use hickory_server::{
     zone_handler::{AuthLookup, LookupControlFlow, LookupError, LookupOptions, LookupRecords},
 };
 
+pub type SearchResult = (LookupControlFlow<AuthLookup>, Option<TSigResponseContext>);
+
 /// Extracts the single query of a request.
 ///
 /// `Catalog` answers `FormErr` to any request that doesn't carry exactly one
@@ -25,21 +27,13 @@ use hickory_server::{
 /// with a single query. Handlers therefore don't need to aggregate per-query
 /// results: they run `lookup` once. A multi-question request is reported as an
 /// error in release builds and trips an assertion in debug builds.
-pub fn single_query(
-    request: &Request,
-) -> Result<&LowerQuery, (LookupControlFlow<AuthLookup>, Option<TSigResponseContext>)> {
+///
+/// clippy suggested to Box the error variant since it would generate a very
+/// large type. Also it's on the cold path so the allocation cost is minimal.
+pub fn single_query(request: &Request) -> &LowerQuery {
     match request.queries.queries() {
-        [query] => Ok(query),
-        queries => {
-            let count = queries.len();
-            debug_assert_eq!(count, 1, "the catalog only searches one query at a time");
-
-            tracing::error!("zone handler searched with {count} queries");
-            Err((
-                LookupControlFlow::Break(Err(LookupError::BadQueryCount(count))),
-                None,
-            ))
-        }
+        [query] => query,
+        _ => unreachable!("the catalog only searches one query at a time"),
     }
 }
 
@@ -186,6 +180,11 @@ pub fn name_to_path(name: &Name) -> Vec<Cow<'_, str>> {
         .collect()
 }
 
+/// Creates a name from an iterator of labels.
+///
+/// # Errors
+///
+/// Returns error if hickory cannot convert the labels.
 pub fn name_from_path<I, D, L>(labels: I) -> Result<Name, ProtoError>
 where
     I: IntoIterator<IntoIter = D>,

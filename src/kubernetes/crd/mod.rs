@@ -92,9 +92,13 @@ impl TryFrom<&DnsRecord> for IndexableDnsRecord {
                 .or_insert_with(|| d.rdatas());
         }
 
+        let mut name =
+            LowerName::from_str(&value.spec.fqdn).map_err(KubernetesCrdError::InvalidName)?;
+        name.set_fqdn(true);
+
         Ok(IndexableDnsRecord {
             k8s_uid: value.uid().ok_or(KubernetesCrdError::MissingUID)?,
-            name: LowerName::from_str(&value.spec.fqdn).map_err(KubernetesCrdError::InvalidName)?,
+            name,
             rdata,
             nets: value
                 .spec

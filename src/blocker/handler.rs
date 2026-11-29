@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use hickory_server::{
     dnssec::NxProofKind,
-    proto::rr::{LowerName, Name, RecordType, TSigResponseContext},
+    proto::rr::{LowerName, Name, RecordType},
     server::{Request, RequestInfo},
     zone_handler::{
         AuthLookup, AxfrPolicy, LookupControlFlow, LookupOptions, Nsec3QueryInfo, ZoneHandler,
@@ -71,17 +71,13 @@ impl ZoneHandler for BlockerZoneHandler {
         &self,
         request: &Request,
         lookup_options: LookupOptions,
-    ) -> (LookupControlFlow<AuthLookup>, Option<TSigResponseContext>) {
-        let query = match utils::single_query(request) {
-            Ok(query) => query,
-            Err(response) => return response,
-        };
+    ) -> utils::SearchResult {
+        let query = utils::single_query(request);
+        let lookup = self
+            .lookup(query.name(), query.query_type(), None, lookup_options)
+            .await;
 
-        (
-            self.lookup(query.name(), query.query_type(), None, lookup_options)
-                .await,
-            None,
-        )
+        (lookup, None)
     }
 
     async fn nsec_records(&self, _: &LowerName, _: LookupOptions) -> LookupControlFlow<AuthLookup> {

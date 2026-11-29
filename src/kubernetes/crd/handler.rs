@@ -1,18 +1,11 @@
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 
-use futures::future::join_all;
 use hickory_server::{
     dnssec::NxProofKind,
-    proto::{
-        op::{Message, ResponseCode},
-        rr::{self, LowerName, Name, RData, Record, RecordType, TSigResponseContext},
-    },
+    proto::rr::{self, LowerName, Name, RData, Record, RecordSet, RecordType},
     server::{Request, RequestInfo},
     zone_handler::{
-        AuthLookup, AxfrPolicy, Catalog, LookupControlFlow, LookupError, LookupOptions,
+        AuthLookup, AxfrPolicy, Catalog, LookupControlFlow, LookupOptions, LookupRecords,
         Nsec3QueryInfo, ZoneHandler, ZoneType,
     },
 };
@@ -59,44 +52,54 @@ impl ZoneHandler for KubernetesCrdZoneHandler {
         request_info: Option<&RequestInfo<'_>>,
         lookup_options: LookupOptions,
     ) -> LookupControlFlow<AuthLookup> {
-        let lock = self.context.read().await;
-
-        let labels_idx = lock.get_idx_by_name(query_name);
-        if labels_idx.is_empty() {
-            return LookupControlFlow::Skip;
-        }
-
         // Without a request there is no client to filter on: never serve a
         // record that the `clients:` field may have restricted (hickory only
         // omits the request info for its internal SOA/NS lookups).
-        let Some(client_ip) = request_info.map(|request_info| request_info.src.ip()) else {
+        let Some(client_ip) = request_info.map(|ri| ri.src.ip()) else {
             return LookupControlFlow::Skip;
         };
 
-        let net_idx = lock.get_idx_by_client_ip(&client_ip);
-        let allowed_idx: HashSet<_> = labels_idx.intersection(&net_idx).copied().collect();
-        if allowed_idx.is_empty() {
-            return LookupControlFlow::Break(Ok(AuthLookup::Empty));
+        let ctx = self.context.read().await;
+
+        let mut allowed_idx = ctx
+            .get_idx_by_name(query_name)
+            .unwrap()
+            .iter()
+            .copied()
+            .filter(|i| {
+                let entry = &ctx.entries[*i];
+                entry.nets.iter().any(|n| n.contains_host(&client_ip))
+            })
+            .peekable();
+
+        // If the zone contains record, but the client wasn't in the list of
+        // those allowed to accesss, then we pass the query to upstreams
+        // transparently.
+        if allowed_idx.peek().is_none() {
+            return LookupControlFlow::Skip;
         }
 
-        let rtype_idx = lock.get_idx_by_rtype(query_type);
-        let mut final_set = HashSet::new();
+        let mut records_by_type = HashMap::<RecordType, RecordSet>::new();
+
         for i in allowed_idx {
-            let entry = &lock.entries[i];
+            let entry = &ctx.entries[i];
+
+            // If the entry has a CNAME record, then we must return it and
+            // nothing else.
             if let Some(rdata) = entry
                 .rdata
                 .get(&RecordType::CNAME)
                 .and_then(|rdata| rdata.first())
             {
                 let record = Record::from_rdata(query_name.into(), TTL, rdata.clone());
-                let mut message = Message::query().into_response();
-                message.add_answer(record);
-                let initial_lookup = LookupControlFlow::Continue(Ok(AuthLookup::Response(message)));
+
+                let initial_lookup = LookupControlFlow::Continue(Ok(AuthLookup::answers(
+                    LookupRecords::Section(vec![record]),
+                    None,
+                )));
 
                 let RData::CNAME(rr::rdata::CNAME(name)) = rdata else {
-                    return LookupControlFlow::Break(Err(LookupError::ResponseCode(
-                        ResponseCode::ServFail,
-                    )));
+                    unreachable!("if rtype is CNAME then the rdata inside must be CNAME");
                 };
 
                 let mut name: LowerName = name.into();
@@ -105,83 +108,73 @@ impl ZoneHandler for KubernetesCrdZoneHandler {
 
                 let mut lookups = vec![initial_lookup];
 
-                if let Some(zh) = zone_handlers {
-                    let pending_lookups = zh
-                        .iter()
-                        .map(|zh| zh.lookup(&name, query_type, request_info, lookup_options));
+                // Drop the lock before iterating over all the CNAMEs.
+                drop(ctx);
 
-                    lookups.extend(join_all(pending_lookups).await);
+                if let Some(zhs) = zone_handlers {
+                    // We need to lookup sequentially so that if the blocker handler returns NXDOMAIN we don't
+                    // wastefully query the upstream resolver.
+                    for zh in zhs {
+                        let lookup = zh
+                            .lookup(&name, query_type, request_info, lookup_options)
+                            .await;
+
+                        let is_break = lookup.is_break();
+                        lookups.push(lookup);
+
+                        if is_break {
+                            break;
+                        }
+                    }
                 }
 
                 return utils::merge_lookups(lookups);
             }
 
-            if query_type != RecordType::ANY && !rtype_idx.contains(&i) {
-                continue;
-            }
-
-            final_set.insert(i);
-        }
-
-        let mut final_by_rname_rtype = HashMap::<(Name, RecordType), Vec<Record>>::new();
-        for i in final_set {
-            let entry = &lock.entries[i];
-
-            for d in entry
+            for e in entry
                 .rdata
                 .iter()
                 .filter(|d| query_type == RecordType::ANY || *d.0 == query_type)
             {
-                final_by_rname_rtype
-                    .entry((entry.name.clone().into(), *d.0))
+                records_by_type
+                    .entry(*e.0)
                     .and_modify(|v| {
-                        v.extend(d.1.iter().cloned().map(|rdata| {
-                            Record::from_rdata(query_name.clone().into(), TTL, rdata)
-                        }));
+                        utils::add_rdata_to_record_set(v, e.1.iter().cloned());
                     })
                     .or_insert_with(|| {
-                        d.1.iter()
-                            .cloned()
-                            .map(|rdata| Record::from_rdata(query_name.clone().into(), TTL, rdata))
-                            .collect()
+                        utils::new_record_set(query_name, *e.0, TTL, e.1.iter().cloned())
                     });
             }
         }
 
-        // A `Message` and not an `AuthLookup::Resolved`: this handler is in a
-        // primary zone, and the catalog's authoritative response builder only
-        // re-emits the answer and additional sections of a lookup. Only
-        // `ZoneType::External` handlers (the resolver) need `Resolved` to keep
-        // the authority section.
-        let mut message = Message::query().into_response();
-        message.add_answers(final_by_rname_rtype.into_values().flatten());
-        LookupControlFlow::Continue(Ok(AuthLookup::Response(message)))
+        LookupControlFlow::Continue(Ok(AuthLookup::answers(
+            LookupRecords::many(
+                lookup_options,
+                records_by_type.into_values().map(Arc::new).collect(),
+            ),
+            None,
+        )))
     }
 
     async fn search(
         &self,
         request: &Request,
         lookup_options: LookupOptions,
-    ) -> (LookupControlFlow<AuthLookup>, Option<TSigResponseContext>) {
-        let query = match utils::single_query(request) {
-            Ok(query) => query,
-            Err(response) => return response,
-        };
-
+    ) -> utils::SearchResult {
+        let query = utils::single_query(request);
         // `request_info()` only fails when the request doesn't carry exactly
         // one query, which `single_query` already ruled out.
         let request_info = request.request_info().ok();
-
-        (
-            self.lookup(
+        let lookup = self
+            .lookup(
                 query.name(),
                 query.query_type(),
                 request_info.as_ref(),
                 lookup_options,
             )
-            .await,
-            None,
-        )
+            .await;
+
+        (lookup, None)
     }
 
     async fn nsec_records(&self, _: &LowerName, _: LookupOptions) -> LookupControlFlow<AuthLookup> {
