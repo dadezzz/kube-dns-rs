@@ -61,7 +61,7 @@ completion before/can run alongside the server):
 Zone handlers implement hickory's `ZoneHandler` trait (see any `handler.rs`).
 Shared record-set/aggregation helpers live in `src/utils/mod.rs`
 (`new_a_record_set`, `new_aaaa_record_set`, `break_with_nxdomain`,
-`continue_with_recordset`, `handler_search_aggregator`, `name_to_labels`).
+`continue_with_recordset`, `single_query`, `merge_lookups`, `name_to_path`).
 Domain matching uses the generic prefix trie in `src/trie.rs`.
 
 ## Conventions & gotchas

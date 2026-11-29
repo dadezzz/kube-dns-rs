@@ -55,7 +55,6 @@ pub struct EndpointSlicePortKey {
 }
 
 #[derive(Debug)]
-
 pub enum EndpointSliceEndpoint {
     Kubernetes {
         name: String,
@@ -76,7 +75,6 @@ impl EndpointSliceEndpoint {
 }
 
 #[derive(Debug)]
-
 pub struct EndpointSliceEntry {
     pub endpoints: Vec<EndpointSliceEndpoint>,
     pub ports: HashMap<EndpointSlicePortKey, i32>,

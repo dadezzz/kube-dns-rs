@@ -74,8 +74,10 @@ impl BlockerRefresherTaskContext {
                 // Remove wildcards.
                 let line = line.trim_start_matches("*.");
 
-                let name = Name::from_str(line).map_err(Error::NameParse);
-                Some(name)
+                Some(match Name::from_str(line) {
+                    Ok(name) => Ok(name.to_lowercase()),
+                    Err(e) => Err(Error::NameParse(e)),
+                })
             })
             .collect::<Result<_, _>>()?;
 

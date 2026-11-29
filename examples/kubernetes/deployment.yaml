@@ -45,7 +45,7 @@ spec:
             tcpSocket:
               port: 1053
           volumeMounts:
-            - mountPath: /etc/kube-dns-rs/config.yaml
+            - mountPath: /etc/kube-dns-rs
               name: config
       enableServiceLinks: false
       securityContext:

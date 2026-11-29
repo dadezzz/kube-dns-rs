@@ -7,6 +7,12 @@ use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
 use tokio::net::{TcpListener, UdpSocket};
+use tracing_subscriber::{
+    Layer,
+    filter::{LevelFilter, Targets},
+    layer::SubscriberExt,
+    util::SubscriberInitExt,
+};
 
 use crate::{
     blocker,
@@ -32,7 +38,16 @@ pub enum Error {
 }
 
 pub fn start_logger() {
-    tracing_subscriber::fmt().init();
+    // `hickory_server::server` logs every query at INFO level and
+    // `hickory_server::zone_handler::catalog` warns about missing DNSSEC
+    // proofs for our custom (non-signing) zone handlers; both are noise here.
+    let filter = Targets::new()
+        .with_default(LevelFilter::INFO)
+        .with_target("hickory_server::server", LevelFilter::WARN); // Disable default query logging.
+
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_filter(filter))
+        .init();
 }
 
 pub fn load_settings(file: &str) -> Result<Settings, Error> {

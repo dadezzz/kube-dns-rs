@@ -105,19 +105,27 @@ impl<V> Trie<V> {
         &'a I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let mut matched_path = Vec::new();
-        let mut matched_node = &self.root;
+        let mut labels = Vec::new();
+        let mut node = &self.root;
+        let mut best: Option<(usize, &V)> = node.value.as_ref().map(|v| (0, v));
 
         for key in path {
-            if let Some((key, child)) = matched_node.children.get_key_value(key.as_ref()) {
-                matched_path.push(key.as_str());
-                matched_node = child;
-            } else {
-                break;
+            if let Some(value) = node.value.as_ref() {
+                best = Some((labels.len(), value));
             }
+
+            let Some((key, child)) = node.children.get_key_value(key.as_ref()) else {
+                break;
+            };
+
+            labels.push(key.as_str());
+            node = child;
         }
 
-        (matched_path, matched_node.value.as_ref())
+        match best {
+            Some((len, value)) => (labels[..len].to_vec(), Some(value)),
+            None => (labels, node.value.as_ref()),
+        }
     }
 }
 
@@ -149,6 +157,15 @@ mod test {
     fn matches_exact_path() {
         let trie = create_trie();
         let (matched_path, value) = trie.find_closest_prefix(&["a", "b"]);
+        assert_eq!(matched_path, ["a", "b"]);
+        assert_eq!(value, Some(&true));
+    }
+
+    #[test]
+    fn matches_last_defined_prefix() {
+        let mut trie = create_trie();
+        trie.insert(&["a", "b", "c", "d"], false);
+        let (matched_path, value) = trie.find_closest_prefix(&["a", "b", "c"]);
         assert_eq!(matched_path, ["a", "b"]);
         assert_eq!(value, Some(&true));
     }

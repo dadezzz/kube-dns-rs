@@ -8,16 +8,19 @@ rules:
     resources:
       - services
     verbs:
+      - list
       - watch
   - apiGroups:
       - discovery.k8s.io
     resources:
       - endpointslices
     verbs:
+      - list
       - watch
   - apiGroups:
       - zarantonello.dev
     resources:
       - dnsrecords
     verbs:
+      - list
       - watch

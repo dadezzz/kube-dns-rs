@@ -2,11 +2,42 @@ apiVersion: v1
 data:
   config.yaml: |
     blocker:
-      allowlist_urls: []
-      blocklist_urls: []
-    listeners:
-      tcp: "[::]:1053"
-      udp: "[::]:1053"
+      allowlist_urls:
+        - https://badblock.celenity.dev/wildcards-star/push_whitelist.txt
+      blocklist_urls:
+        - https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/wildcard/dyndns.txt
+        - https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/wildcard/fake-onlydomains.txt
+        - https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/wildcard/gambling.txt
+        - https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/wildcard/hoster-onlydomains.txt
+        - https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/wildcard/native.samsung.txt
+        - https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/wildcard/native.tiktok.extended.txt
+        - https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/wildcard/native.winoffice.txt
+        - https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/wildcard/native.xiaomi.txt
+        - https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/wildcard/pro.plus.txt
+        - https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/wildcard/tif.txt
     kubernetes:
       cluster_domain: k8s.zarantonello.dev
+    listeners:
+      - addr: "[::]:1053"
+        type: UDP
+      - addr: "[::]:1053"
+        timeout: 10
+        type: TCP
+    upstreams:
+      - addr: 9.9.9.9:853
+        hostname: dns.quad9.net
+        trust_negative_responses: true
+        type: TLS
+      - addr: 149.112.112.112:853
+        hostname: dns.quad9.net
+        trust_negative_responses: true
+        type: TLS
+      - addr: 1.1.1.1:853
+        hostname: one.one.one.one
+        trust_negative_responses: true
+        type: TLS
+      - addr: 1.0.0.1:853
+        hostname: one.one.one.one
+        trust_negative_responses: true
+        type: TLS
 kind: ConfigMap

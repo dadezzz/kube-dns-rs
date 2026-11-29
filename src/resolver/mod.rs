@@ -1,16 +1,16 @@
-use std::{sync::Arc, time::Instant};
+use std::sync::Arc;
 
-use futures::future::join_all;
 use hickory_resolver::{
     Resolver,
     config::{ResolveHosts, ResolverConfig, ResolverOpts},
 };
 use hickory_server::{
+    dnssec::NxProofKind,
     net::runtime::TokioRuntimeProvider,
-    proto::rr::{LowerName, Name, RecordSet, RecordType, TSigResponseContext},
+    proto::rr::{LowerName, Name, RecordType, TSigResponseContext},
     server::{Request, RequestInfo},
     zone_handler::{
-        AuthLookup, AxfrPolicy, LookupControlFlow, LookupError, LookupOptions, LookupRecords,
+        AuthLookup, AxfrPolicy, LookupControlFlow, LookupError, LookupOptions, Nsec3QueryInfo,
         ZoneHandler, ZoneType,
     },
 };
@@ -29,9 +29,10 @@ impl ResolverZoneHandler {
         let config = ResolverConfig::from_parts(None, Vec::new(), upstreams);
 
         let mut options = ResolverOpts::default();
-        options.use_hosts_file = ResolveHosts::Never;
         // TODO: set to 0 to disable the inner cache when we implement our own.
         options.cache_size = 500;
+        options.use_hosts_file = ResolveHosts::Never;
+        options.validate = true; // Validate using hickory default trust anchors.
 
         let resolver = Resolver::builder_with_config(config, TokioRuntimeProvider::new())
             .with_options(options)
@@ -57,7 +58,7 @@ impl ZoneHandler for ResolverZoneHandler {
     }
 
     fn can_validate_dnssec(&self) -> bool {
-        false
+        true
     }
 
     fn origin(&self) -> &LowerName {
@@ -69,38 +70,13 @@ impl ZoneHandler for ResolverZoneHandler {
         name: &LowerName,
         rtype: RecordType,
         _request_info: Option<&RequestInfo<'_>>,
-        lookup_options: LookupOptions,
+        _lookup_options: LookupOptions,
     ) -> LookupControlFlow<AuthLookup> {
-        let lookup = self.resolver.lookup(name, rtype).await;
-
-        match lookup {
-            Ok(v) => {
-                let ttl = v
-                    .valid_until()
-                    .duration_since(Instant::now())
-                    .as_secs()
-                    .try_into()
-                    .unwrap();
-
-                let mut answers_rset = RecordSet::with_ttl(name.into(), rtype, ttl);
-                answers_rset.set_records(v.answers().into());
-
-                let answers = LookupRecords::new(lookup_options, Arc::new(answers_rset));
-
-                let mut additionals_rset = RecordSet::with_ttl(name.into(), rtype, ttl);
-                additionals_rset.set_records(v.answers().into());
-
-                let additionals = if additionals_rset.is_empty() {
-                    None
-                } else {
-                    Some(LookupRecords::new(
-                        lookup_options,
-                        Arc::new(additionals_rset),
-                    ))
-                };
-
-                LookupControlFlow::Continue(Ok(AuthLookup::answers(answers, additionals)))
-            }
+        // The `Lookup` is handed back untouched: `AuthLookup::Resolved` is the
+        // only variant for which the catalog keeps the answer, authority and
+        // additional sections (with their upstream TTLs) intact.
+        match self.resolver.lookup(name, rtype).await {
+            Ok(lookup) => LookupControlFlow::Continue(Ok(AuthLookup::Resolved(lookup))),
             Err(e) => LookupControlFlow::Break(Err(LookupError::NetError(e))),
         }
     }
@@ -110,22 +86,32 @@ impl ZoneHandler for ResolverZoneHandler {
         request: &Request,
         lookup_options: LookupOptions,
     ) -> (LookupControlFlow<AuthLookup>, Option<TSigResponseContext>) {
-        let lookups = request
-            .queries
-            .queries()
-            .iter()
-            .map(|q| self.lookup(q.name(), q.query_type(), None, lookup_options));
-
-        let lookups = join_all(lookups).await;
+        let query = match utils::single_query(request) {
+            Ok(query) => query,
+            Err(response) => return response,
+        };
 
         (
-            utils::handler_search_aggregator(lookups, lookup_options, true),
+            self.lookup(query.name(), query.query_type(), None, lookup_options)
+                .await,
             None,
         )
     }
 
     async fn nsec_records(&self, _: &LowerName, _: LookupOptions) -> LookupControlFlow<AuthLookup> {
         LookupControlFlow::Skip
+    }
+
+    async fn nsec3_records(
+        &self,
+        _: Nsec3QueryInfo<'_>,
+        _: LookupOptions,
+    ) -> LookupControlFlow<AuthLookup> {
+        LookupControlFlow::Skip
+    }
+
+    fn nx_proof_kind(&self) -> Option<&NxProofKind> {
+        None
     }
 
     fn metrics_label(&self) -> &'static str {

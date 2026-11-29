@@ -30,10 +30,10 @@ upstreams:
     trust_negative_responses: true
     type: TLS
   - addr: 1.1.1.1:853
-    hostname: dns.quad9.net
+    hostname: one.one.one.one
     trust_negative_responses: true
     type: TLS
   - addr: 1.0.0.1:853
-    hostname: dns.quad9.net
+    hostname: one.one.one.one
     trust_negative_responses: true
     type: TLS

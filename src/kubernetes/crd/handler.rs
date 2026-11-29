@@ -5,14 +5,15 @@ use std::{
 
 use futures::future::join_all;
 use hickory_server::{
+    dnssec::NxProofKind,
     proto::{
-        op::ResponseCode,
-        rr::{self, LowerName, Name, RData, RecordSet, RecordType, TSigResponseContext},
+        op::{Message, ResponseCode},
+        rr::{self, LowerName, Name, RData, Record, RecordType, TSigResponseContext},
     },
     server::{Request, RequestInfo},
     zone_handler::{
         AuthLookup, AxfrPolicy, Catalog, LookupControlFlow, LookupError, LookupOptions,
-        ZoneHandler, ZoneType,
+        Nsec3QueryInfo, ZoneHandler, ZoneType,
     },
 };
 use tokio::sync::RwLock;
@@ -65,7 +66,13 @@ impl ZoneHandler for KubernetesCrdZoneHandler {
             return LookupControlFlow::Skip;
         }
 
-        let client_ip = request_info.unwrap().src.ip();
+        // Without a request there is no client to filter on: never serve a
+        // record that the `clients:` field may have restricted (hickory only
+        // omits the request info for its internal SOA/NS lookups).
+        let Some(client_ip) = request_info.map(|request_info| request_info.src.ip()) else {
+            return LookupControlFlow::Skip;
+        };
+
         let net_idx = lock.get_idx_by_client_ip(&client_ip);
         let allowed_idx: HashSet<_> = labels_idx.intersection(&net_idx).copied().collect();
         if allowed_idx.is_empty() {
@@ -76,15 +83,17 @@ impl ZoneHandler for KubernetesCrdZoneHandler {
         let mut final_set = HashSet::new();
         for i in allowed_idx {
             let entry = &lock.entries[i];
-            if let Some(rdata) = entry.rdata.get(&RecordType::CNAME) {
-                let record_set = utils::new_record_set(
-                    query_name.clone(),
-                    RecordType::CNAME,
-                    TTL,
-                    rdata.clone(),
-                );
+            if let Some(rdata) = entry
+                .rdata
+                .get(&RecordType::CNAME)
+                .and_then(|rdata| rdata.first())
+            {
+                let record = Record::from_rdata(query_name.into(), TTL, rdata.clone());
+                let mut message = Message::query().into_response();
+                message.add_answer(record);
+                let initial_lookup = LookupControlFlow::Continue(Ok(AuthLookup::Response(message)));
 
-                let RData::CNAME(rr::rdata::CNAME(name)) = rdata.first().unwrap() else {
+                let RData::CNAME(rr::rdata::CNAME(name)) = rdata else {
                     return LookupControlFlow::Break(Err(LookupError::ResponseCode(
                         ResponseCode::ServFail,
                     )));
@@ -94,19 +103,17 @@ impl ZoneHandler for KubernetesCrdZoneHandler {
                 name.set_fqdn(true);
                 let zone_handlers = self.catalog.find(&name);
 
+                let mut lookups = vec![initial_lookup];
+
                 if let Some(zh) = zone_handlers {
-                    let lookups = zh
+                    let pending_lookups = zh
                         .iter()
                         .map(|zh| zh.lookup(&name, query_type, request_info, lookup_options));
 
-                    let mut lookups = join_all(lookups).await;
-                    lookups.push(utils::continue_with_recordset(
-                        lookup_options,
-                        vec![record_set],
-                        None,
-                    ));
-                    return utils::handler_search_aggregator(lookups, lookup_options, false);
+                    lookups.extend(join_all(pending_lookups).await);
                 }
+
+                return utils::merge_lookups(lookups);
             }
 
             if query_type != RecordType::ANY && !rtype_idx.contains(&i) {
@@ -116,7 +123,7 @@ impl ZoneHandler for KubernetesCrdZoneHandler {
             final_set.insert(i);
         }
 
-        let mut final_by_rname_rtype = HashMap::<(Name, RecordType), RecordSet>::new();
+        let mut final_by_rname_rtype = HashMap::<(Name, RecordType), Vec<Record>>::new();
         for i in final_set {
             let entry = &lock.entries[i];
 
@@ -127,20 +134,28 @@ impl ZoneHandler for KubernetesCrdZoneHandler {
             {
                 final_by_rname_rtype
                     .entry((entry.name.clone().into(), *d.0))
-                    .and_modify(|rs| {
-                        utils::add_rdata_to_record_set(rs, d.1.clone());
+                    .and_modify(|v| {
+                        v.extend(d.1.iter().cloned().map(|rdata| {
+                            Record::from_rdata(query_name.clone().into(), TTL, rdata)
+                        }));
                     })
                     .or_insert_with(|| {
-                        utils::new_record_set(query_name.clone(), *d.0, TTL, d.1.clone())
+                        d.1.iter()
+                            .cloned()
+                            .map(|rdata| Record::from_rdata(query_name.clone().into(), TTL, rdata))
+                            .collect()
                     });
             }
         }
 
-        utils::continue_with_recordset(
-            lookup_options,
-            final_by_rname_rtype.into_values().collect(),
-            None,
-        )
+        // A `Message` and not an `AuthLookup::Resolved`: this handler is in a
+        // primary zone, and the catalog's authoritative response builder only
+        // re-emits the answer and additional sections of a lookup. Only
+        // `ZoneType::External` handlers (the resolver) need `Resolved` to keep
+        // the authority section.
+        let mut message = Message::query().into_response();
+        message.add_answers(final_by_rname_rtype.into_values().flatten());
+        LookupControlFlow::Continue(Ok(AuthLookup::Response(message)))
     }
 
     async fn search(
@@ -148,27 +163,41 @@ impl ZoneHandler for KubernetesCrdZoneHandler {
         request: &Request,
         lookup_options: LookupOptions,
     ) -> (LookupControlFlow<AuthLookup>, Option<TSigResponseContext>) {
-        let request_info = request.request_info().unwrap();
+        let query = match utils::single_query(request) {
+            Ok(query) => query,
+            Err(response) => return response,
+        };
 
-        let lookups = request.queries.queries().iter().map(|q| {
-            self.lookup(
-                q.name(),
-                q.query_type(),
-                Some(&request_info),
-                lookup_options,
-            )
-        });
-
-        let lookups = join_all(lookups).await;
+        // `request_info()` only fails when the request doesn't carry exactly
+        // one query, which `single_query` already ruled out.
+        let request_info = request.request_info().ok();
 
         (
-            utils::handler_search_aggregator(lookups, lookup_options, false),
+            self.lookup(
+                query.name(),
+                query.query_type(),
+                request_info.as_ref(),
+                lookup_options,
+            )
+            .await,
             None,
         )
     }
 
     async fn nsec_records(&self, _: &LowerName, _: LookupOptions) -> LookupControlFlow<AuthLookup> {
         LookupControlFlow::Skip
+    }
+
+    async fn nsec3_records(
+        &self,
+        _: Nsec3QueryInfo<'_>,
+        _: LookupOptions,
+    ) -> LookupControlFlow<AuthLookup> {
+        LookupControlFlow::Skip
+    }
+
+    fn nx_proof_kind(&self) -> Option<&NxProofKind> {
+        None
     }
 
     fn metrics_label(&self) -> &'static str {

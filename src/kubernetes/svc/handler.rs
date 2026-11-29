@@ -1,11 +1,12 @@
 use std::{borrow::Cow, net::IpAddr, sync::Arc};
 
-use futures::future::join_all;
 use hickory_server::{
+    dnssec::NxProofKind,
     proto::rr::{self, LowerName, RecordSet, RecordType, TSigResponseContext},
     server::{Request, RequestInfo},
     zone_handler::{
-        AuthLookup, AxfrPolicy, LookupControlFlow, LookupOptions, ZoneHandler, ZoneType,
+        AuthLookup, AxfrPolicy, LookupControlFlow, LookupOptions, Nsec3QueryInfo, ZoneHandler,
+        ZoneType,
     },
 };
 use tokio::sync::RwLock;
@@ -205,22 +206,42 @@ impl ZoneHandler for KubernetesSvcZoneHandler {
         request: &Request,
         lookup_options: LookupOptions,
     ) -> (LookupControlFlow<AuthLookup>, Option<TSigResponseContext>) {
-        let lookups = request
-            .queries
-            .queries()
-            .iter()
-            .map(|q| self.lookup(q.name(), q.query_type(), None, lookup_options));
+        let query = match utils::single_query(request) {
+            Ok(query) => query,
+            Err(response) => return response,
+        };
 
-        let lookups = join_all(lookups).await;
+        let result = self
+            .lookup(query.name(), query.query_type(), None, lookup_options)
+            .await;
 
+        // This handler owns the cluster domain zone, so a name in it that is not
+        // a `<name>.<namespace>.svc.<cluster-domain>` name does not exist. A
+        // `Skip` would let the catalog fall through to the next zone handler,
+        // terminating in a SERVFAIL.
         (
-            utils::handler_search_aggregator(lookups, lookup_options, true),
+            match result {
+                LookupControlFlow::Skip => utils::break_with_nxdomain(),
+                result => result,
+            },
             None,
         )
     }
 
     async fn nsec_records(&self, _: &LowerName, _: LookupOptions) -> LookupControlFlow<AuthLookup> {
         LookupControlFlow::Skip
+    }
+
+    async fn nsec3_records(
+        &self,
+        _: Nsec3QueryInfo<'_>,
+        _: LookupOptions,
+    ) -> LookupControlFlow<AuthLookup> {
+        LookupControlFlow::Skip
+    }
+
+    fn nx_proof_kind(&self) -> Option<&NxProofKind> {
+        None
     }
 
     fn metrics_label(&self) -> &'static str {

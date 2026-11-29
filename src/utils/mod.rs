@@ -11,72 +11,89 @@ use std::{
 use hickory_server::{
     proto::{
         ProtoError,
-        op::ResponseCode,
-        rr::{self, Name, RData, RecordSet, RecordType, domain::IntoLabel},
+        op::{LowerQuery, Message, ResponseCode},
+        rr::{self, Name, RData, RecordSet, RecordType, TSigResponseContext, domain::IntoLabel},
     },
+    server::Request,
     zone_handler::{AuthLookup, LookupControlFlow, LookupError, LookupOptions, LookupRecords},
 };
 
-#[must_use]
-pub fn handler_search_aggregator(
-    lookups: Vec<LookupControlFlow<AuthLookup>>,
-    lookup_options: LookupOptions,
-    nxdomain: bool,
-) -> LookupControlFlow<AuthLookup> {
-    // Used to distinguish between returning a skip to signal the domain is
-    // not managed by this handler vs returning an empty response.
-    let mut zone_exists = false;
+/// Extracts the single query of a request.
+///
+/// `Catalog` answers `FormErr` to any request that doesn't carry exactly one
+/// question *before* consulting a zone handler, so `search` is only ever called
+/// with a single query. Handlers therefore don't need to aggregate per-query
+/// results: they run `lookup` once. A multi-question request is reported as an
+/// error in release builds and trips an assertion in debug builds.
+pub fn single_query(
+    request: &Request,
+) -> Result<&LowerQuery, (LookupControlFlow<AuthLookup>, Option<TSigResponseContext>)> {
+    match request.queries.queries() {
+        [query] => Ok(query),
+        queries => {
+            let count = queries.len();
+            debug_assert_eq!(count, 1, "the catalog only searches one query at a time");
 
-    let mut authority_records = Vec::new();
-    let mut additional_records = Vec::new();
+            tracing::error!("zone handler searched with {count} queries");
+            Err((
+                LookupControlFlow::Break(Err(LookupError::BadQueryCount(count))),
+                None,
+            ))
+        }
+    }
+}
+
+/// Merges the lookups of one or more zone handlers into a single response.
+///
+/// Used by the `DnsRecord` `CNAME` handling, where the `CNAME` record and the
+/// records of its target have to end up in the same answer. Any error aborts the
+/// merge and drops the records collected so far.
+///
+/// The result is an [`AuthLookup::Response`] (not [`AuthLookup::Resolved`]):
+/// `Resolved` is only meaningful for `ZoneType::External` handlers, for which the
+/// catalog keeps all three sections. Handlers with a `ZoneType::Primary` zone are
+/// answered by the catalog's authoritative response builder, which re-emits the
+/// answer and additional sections and drops authorities.
+#[must_use]
+pub fn merge_lookups(lookups: Vec<LookupControlFlow<AuthLookup>>) -> LookupControlFlow<AuthLookup> {
+    let mut message = Message::query().into_response();
 
     for result in lookups {
         match result {
-            LookupControlFlow::Continue(Ok(mut auth_lookup)) => {
-                zone_exists = true;
-
-                let additionals = auth_lookup.take_additionals();
-
-                match additionals {
-                    Some(LookupRecords::ManyRecords(_, records)) => {
-                        additional_records.extend(records);
-                    }
-                    Some(LookupRecords::Records { records, .. }) => {
-                        additional_records.push(records);
-                    }
-                    _ => {}
-                }
-
-                let authorities = auth_lookup.unwrap_records();
-
-                match authorities {
-                    LookupRecords::ManyRecords(_, records) => authority_records.extend(records),
-                    LookupRecords::Records { records, .. } => authority_records.push(records),
-                    _ => {}
-                }
+            LookupControlFlow::Continue(Ok(lookup)) | LookupControlFlow::Break(Ok(lookup)) => {
+                append_lookup(&mut message, &lookup);
             }
             LookupControlFlow::Continue(Err(e)) | LookupControlFlow::Break(Err(e)) => {
-                tracing::warn!("resolving query: {:?}", e);
+                tracing::warn!("resolving query: {e:?}");
                 return LookupControlFlow::Break(Err(e));
             }
             LookupControlFlow::Skip => {}
-            break_ok => return break_ok,
         }
     }
 
-    // Zone was not handled by this handler.
-    if !zone_exists {
-        return if nxdomain {
-            break_with_nxdomain()
-        } else {
-            LookupControlFlow::Skip
-        };
+    LookupControlFlow::Continue(Ok(AuthLookup::Response(message)))
+}
+
+/// Copies all three sections of `lookup` into `message`.
+fn append_lookup(message: &mut Message, lookup: &AuthLookup) {
+    // A resolved lookup keeps its sections to itself, so it can't go through the
+    // accessors used below.
+    if let AuthLookup::Resolved(resolved) = lookup {
+        message.add_answers(resolved.answers().iter().cloned());
+        message.add_authorities(resolved.authorities().iter().cloned());
+        message.add_additionals(resolved.additionals().iter().cloned());
+        return;
     }
 
-    let authorities = LookupRecords::many(lookup_options, authority_records);
-    let additionals = Some(LookupRecords::many(lookup_options, additional_records));
-    let auth_lookup = AuthLookup::answers(authorities, additionals);
-    LookupControlFlow::Continue(Ok(auth_lookup))
+    message.add_answers(lookup.into_iter().cloned());
+
+    if let Some(authorities) = lookup.authorities() {
+        message.add_authorities(authorities.cloned());
+    }
+
+    if let Some(additionals) = lookup.additionals() {
+        message.add_additionals(additionals.cloned());
+    }
 }
 
 #[must_use]
@@ -151,17 +168,14 @@ pub const fn break_with_nxdomain() -> LookupControlFlow<AuthLookup> {
 #[must_use]
 pub fn continue_with_recordset(
     lookup_options: LookupOptions,
-    authorities: Vec<RecordSet>,
+    answers: Vec<RecordSet>,
     additionals: Option<Vec<RecordSet>>,
 ) -> LookupControlFlow<AuthLookup> {
-    let authorities = LookupRecords::many(
-        lookup_options,
-        authorities.into_iter().map(Arc::new).collect(),
-    );
+    let answers = LookupRecords::many(lookup_options, answers.into_iter().map(Arc::new).collect());
     let additionals = additionals
         .map(|rs| LookupRecords::many(lookup_options, rs.into_iter().map(Arc::new).collect()));
 
-    LookupControlFlow::Continue(Ok(AuthLookup::answers(authorities, additionals)))
+    LookupControlFlow::Continue(Ok(AuthLookup::answers(answers, additionals)))
 }
 
 #[must_use]
