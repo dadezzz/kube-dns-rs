@@ -1,7 +1,11 @@
-use std::{net::SocketAddr, str::FromStr, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    str::{FromStr, Utf8Error},
+    sync::Arc,
+    time::Duration,
+};
 
 use hickory_server::proto::{ProtoError, rr::Name};
-use rayon::{iter::ParallelIterator, str::ParallelString};
 use tokio::{
     sync::RwLock,
     task::{JoinError, JoinSet},
@@ -18,6 +22,8 @@ pub enum Error {
     ListFetch(reqwest::Error),
     #[error("failed to parse DNS name: {0}")]
     NameParse(ProtoError),
+    #[error("line is not valid utf8")]
+    UTF8Parse(Utf8Error),
     #[error("failed to join task: {0}")]
     TaskJoin(JoinError),
 }
@@ -52,48 +58,75 @@ struct BlockerRefresherTaskContext {
 
 impl BlockerRefresherTaskContext {
     async fn fetch_list(&self, url: &str) -> Result<Vec<Name>, Error> {
-        let response = self
+        let mut response = self
             .http_client
             .get(url)
+            // TODO: make configurable
+            .timeout(Duration::from_secs(30))
             .send()
             .await
+            .map_err(Error::ListFetch)?
+            .error_for_status()
             .map_err(Error::ListFetch)?;
 
-        let body = response.text().await.map_err(Error::ListFetch)?;
+        let mut pending = Vec::<u8>::new();
+        let mut names = Vec::new();
 
-        let names: Vec<_> = body
-            .par_lines()
-            .filter_map(|line| {
-                let line = line.trim();
+        while let Some(chunk) = response.chunk().await.map_err(Error::ListFetch)? {
+            pending.extend(chunk);
 
-                // Skip comments and empty lines.
-                if line.starts_with('#') || line.is_empty() {
-                    return None;
+            while let Some(pos) = pending.iter().position(|b| *b == b'\n') {
+                match parse_list_line(pending.drain(..=pos).as_slice()) {
+                    Ok(Some(name)) => names.push(name),
+                    Ok(None) => (),
+                    Err(e) => tracing::warn!("parsing blocklist '{url}': {e}"),
                 }
+            }
+        }
 
-                // Remove wildcards.
-                let line = line.trim_start_matches("*.");
-
-                Some(match Name::from_str(line) {
-                    Ok(name) => Ok(name.to_lowercase()),
-                    Err(e) => Err(Error::NameParse(e)),
-                })
-            })
-            .collect::<Result<_, _>>()?;
+        // Parse the last line that may have been left in pending if the list
+        // didn't end with '\n'.
+        match parse_list_line(&pending) {
+            Ok(Some(name)) => names.push(name),
+            Ok(None) => (),
+            Err(e) => tracing::warn!("parsing blocklist '{url}': {e}"),
+        }
 
         Ok(names)
     }
 
     async fn fetch_and_insert(&self) -> Result<(), Error> {
-        let lines = self.fetch_list(&self.url).await?;
+        let list = self.fetch_list(&self.url).await?;
 
         self.context
             .write()
             .await
-            .insert_list(&self.url, lines.iter(), self.status);
+            .insert_list(&self.url, &list, self.status);
 
-        tracing::info!("refreshed list {}, found {} domains", self.url, lines.len());
+        tracing::info!("refreshed list {}, found {} domains", self.url, list.len());
         Ok(())
+    }
+}
+
+fn parse_list_line(line: &[u8]) -> Result<Option<Name>, Error> {
+    let line = match str::from_utf8(line) {
+        Ok(line) => line,
+        Err(e) => return Err(Error::UTF8Parse(e)),
+    };
+
+    let line = line.trim();
+
+    // Skip comments and empty lines.
+    if line.starts_with('#') || line.is_empty() {
+        return Ok(None);
+    }
+
+    // Remove wildcards.
+    let line = line.trim_start_matches("*.");
+
+    match Name::from_str(line) {
+        Ok(name) => Ok(Some(name.to_lowercase())),
+        Err(e) => return Err(Error::NameParse(e)),
     }
 }
 

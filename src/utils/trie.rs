@@ -110,21 +110,21 @@ impl<V> Trie<V> {
         let mut best: Option<(usize, &V)> = node.value.as_ref().map(|v| (0, v));
 
         for key in path {
-            if let Some(value) = node.value.as_ref() {
-                best = Some((labels.len(), value));
-            }
-
             let Some((key, child)) = node.children.get_key_value(key.as_ref()) else {
                 break;
             };
 
             labels.push(key.as_str());
             node = child;
+
+            if let Some(value) = node.value.as_ref() {
+                best = Some((labels.len(), value));
+            }
         }
 
         match best {
             Some((len, value)) => (labels[..len].to_vec(), Some(value)),
-            None => (labels, node.value.as_ref()),
+            None => (Vec::new(), None),
         }
     }
 }
@@ -149,7 +149,7 @@ mod test {
     fn doesnt_match_parent_path() {
         let trie = create_trie();
         let (matched_path, value) = trie.find_closest_prefix(&["a"]);
-        assert_eq!(matched_path, ["a"]);
+        assert_eq!(matched_path, Vec::<&str>::new());
         assert_eq!(value, None);
     }
 
