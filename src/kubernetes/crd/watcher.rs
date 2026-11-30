@@ -21,7 +21,7 @@ impl KubernetesCrdWatcher {
                 .for_each(async |event| {
                     let res = match event {
                         Ok(watcher::Event::Init) => {
-                            ctx.write().await.clear();
+                            ctx.write().await.clear_all();
                             Ok(())
                         }
                         Ok(watcher::Event::InitApply(cr)) => ctx.write().await.add_entry(&cr),

@@ -17,6 +17,9 @@ data:
         - https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/wildcard/tif.txt
     kubernetes:
       cluster_domain: k8s.zarantonello.dev
+      dns_service:
+        name: kube-dns-rs
+        namespace: kube-dns-rs
     listeners:
       - addr: "[::]:1053"
         type: UDP

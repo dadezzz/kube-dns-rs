@@ -4,7 +4,7 @@ pub mod trie;
 
 use std::{
     borrow::Cow,
-    net::{Ipv4Addr, Ipv6Addr},
+    collections::{HashMap, HashSet},
     sync::Arc,
 };
 
@@ -12,10 +12,15 @@ use hickory_server::{
     proto::{
         ProtoError,
         op::{LowerQuery, Message, ResponseCode},
-        rr::{self, Name, RData, RecordSet, RecordType, TSigResponseContext, domain::IntoLabel},
+        rr::{
+            self, LowerName, Name, RData, RecordSet, RecordType, TSigResponseContext,
+            domain::IntoLabel,
+        },
     },
     server::Request,
-    zone_handler::{AuthLookup, LookupControlFlow, LookupError, LookupOptions, LookupRecords},
+    zone_handler::{
+        AuthLookup, Catalog, LookupControlFlow, LookupError, LookupOptions, LookupRecords,
+    },
 };
 
 pub type SearchResult = (LookupControlFlow<AuthLookup>, Option<TSigResponseContext>);
@@ -90,50 +95,6 @@ fn append_lookup(message: &mut Message, lookup: &AuthLookup) {
     }
 }
 
-#[must_use]
-pub fn new_a_record_set<N, I>(name: N, addresses: I, ttl: u32) -> Option<RecordSet>
-where
-    N: Into<Name>,
-    I: IntoIterator<Item = Ipv4Addr>,
-{
-    let mut record_set = RecordSet::with_ttl(name.into(), RecordType::A, ttl);
-
-    addresses
-        .into_iter()
-        .map(|ip| rr::RData::A(rr::rdata::A(ip)))
-        .for_each(|rdata| {
-            record_set.add_rdata(rdata);
-        });
-
-    if record_set.is_empty() {
-        None
-    } else {
-        Some(record_set)
-    }
-}
-
-#[must_use]
-pub fn new_aaaa_record_set<N, I>(name: N, addresses: I, ttl: u32) -> Option<RecordSet>
-where
-    N: Into<Name>,
-    I: IntoIterator<Item = Ipv6Addr>,
-{
-    let mut record_set = RecordSet::with_ttl(name.into(), RecordType::AAAA, ttl);
-
-    addresses
-        .into_iter()
-        .map(|ip| rr::RData::AAAA(rr::rdata::AAAA(ip)))
-        .for_each(|rdata| {
-            record_set.add_rdata(rdata);
-        });
-
-    if record_set.is_empty() {
-        None
-    } else {
-        Some(record_set)
-    }
-}
-
 pub fn add_rdata_to_record_set<I>(record_set: &mut RecordSet, rdata: I)
 where
     I: IntoIterator<Item = RData>,
@@ -155,21 +116,176 @@ where
 }
 
 #[must_use]
-pub const fn break_with_nxdomain() -> LookupControlFlow<AuthLookup> {
-    LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::NXDomain)))
-}
-
-#[must_use]
-pub fn continue_with_recordset(
+pub fn continue_with_recordsets<I, J>(
     lookup_options: LookupOptions,
-    answers: Vec<RecordSet>,
-    additionals: Option<Vec<RecordSet>>,
-) -> LookupControlFlow<AuthLookup> {
-    let answers = LookupRecords::many(lookup_options, answers.into_iter().map(Arc::new).collect());
-    let additionals = additionals
-        .map(|rs| LookupRecords::many(lookup_options, rs.into_iter().map(Arc::new).collect()));
+    answers: I,
+    additionals: J,
+) -> LookupControlFlow<AuthLookup>
+where
+    I: IntoIterator<Item = RecordSet>,
+    J: IntoIterator<Item = RecordSet>,
+{
+    let answers_vec: Vec<_> = answers.into_iter().map(Arc::new).collect();
+    let answers = LookupRecords::many(lookup_options, answers_vec);
+
+    let additionals_vec: Vec<_> = additionals.into_iter().map(Arc::new).collect();
+    let additionals = (!additionals_vec.is_empty())
+        .then_some(LookupRecords::many(lookup_options, additionals_vec));
 
     LookupControlFlow::Continue(Ok(AuthLookup::answers(answers, additionals)))
+}
+
+/// Default TTL for Kubernetes-derived records.
+pub const TTL: u32 = 30;
+
+/// Returns the CNAME rdata and its target, if `rdata_by_type` contains a CNAME.
+#[must_use]
+pub fn cname_target(
+    rdata_by_type: &HashMap<RecordType, Vec<RData>>,
+) -> Option<(&RData, LowerName)> {
+    let rdata = rdata_by_type.get(&RecordType::CNAME)?.first()?;
+    let RData::CNAME(rr::rdata::CNAME(name)) = rdata else {
+        return None;
+    };
+
+    let mut target = LowerName::new(name);
+    target.set_fqdn(true);
+
+    Some((rdata, target))
+}
+
+/// Builds the answer for a single CNAME RR.
+#[must_use]
+pub fn cname_lookup(
+    name: &LowerName,
+    rdata: RData,
+    lookup_options: LookupOptions,
+) -> LookupControlFlow<AuthLookup> {
+    continue_with_recordsets(
+        lookup_options,
+        [new_record_set(name, RecordType::CNAME, TTL, [rdata])],
+        [],
+    )
+}
+
+/// Adds the rdata matching `query_type` to `records`, keyed by record type.
+pub fn add_record_sets(
+    records: &mut HashMap<RecordType, RecordSet>,
+    name: &LowerName,
+    rdata_by_type: &HashMap<RecordType, Vec<RData>>,
+    query_type: RecordType,
+    ttl: u32,
+) {
+    for (rtype, rdata) in rdata_by_type
+        .iter()
+        .filter(|(rtype, _)| query_type == RecordType::ANY || **rtype == query_type)
+    {
+        records
+            .entry(*rtype)
+            .and_modify(|record_set| {
+                add_rdata_to_record_set(record_set, rdata.iter().cloned());
+            })
+            .or_insert_with(|| new_record_set(name, *rtype, ttl, rdata.iter().cloned()));
+    }
+}
+
+/// What the chain walker should do with the current CNAME target.
+pub enum CnameChainStep {
+    /// The name is a CNAME; continue at the target.
+    Cname(RData, LowerName),
+    /// The name has terminal records; the lookup is already built.
+    Terminal(LookupControlFlow<AuthLookup>),
+    /// Resolve the name through the catalog (blocker/resolver/other zones).
+    External,
+    /// The name does not exist; drop the partial chain and answer NXDOMAIN.
+    Missing,
+}
+
+/// Outcome of [`follow_cname_chain`].
+pub enum CnameChainResult {
+    /// The whole chain was resolved locally.
+    Complete(LookupControlFlow<AuthLookup>),
+    /// The chain reached a name that must be resolved through the catalog.
+    External {
+        target: LowerName,
+        lookups: Vec<LookupControlFlow<AuthLookup>>,
+    },
+}
+
+/// Follows a CNAME chain, adding each CNAME RR to the answer and detecting
+/// loops. The caller only has to decide what the current target is.
+#[must_use]
+pub fn follow_cname_chain<F>(
+    query_name: &LowerName,
+    mut current: LowerName,
+    lookup_options: LookupOptions,
+    initial_cname: RData,
+    mut step: F,
+) -> CnameChainResult
+where
+    F: FnMut(&LowerName) -> CnameChainStep,
+{
+    let mut lookups = vec![cname_lookup(query_name, initial_cname, lookup_options)];
+    let mut visited = HashSet::from([query_name.clone()]);
+
+    loop {
+        if !visited.insert(current.clone()) {
+            return CnameChainResult::Complete(LookupControlFlow::Break(Err(
+                LookupError::ResponseCode(ResponseCode::ServFail),
+            )));
+        }
+
+        match step(&current) {
+            CnameChainStep::Cname(rdata, next) => {
+                lookups.push(cname_lookup(&current, rdata, lookup_options));
+                current = next;
+            }
+            CnameChainStep::Terminal(lookup) => {
+                lookups.push(lookup);
+                return CnameChainResult::Complete(merge_lookups(lookups));
+            }
+            CnameChainStep::External => {
+                return CnameChainResult::External {
+                    target: current,
+                    lookups,
+                };
+            }
+            CnameChainStep::Missing => {
+                return CnameChainResult::Complete(LookupControlFlow::Break(Err(
+                    LookupError::ResponseCode(ResponseCode::NXDomain),
+                )));
+            }
+        }
+    }
+}
+
+/// Resolves a CNAME target through the catalog, stopping at the first handler
+/// that breaks the lookup chain.
+pub async fn follow_external(
+    catalog: &Catalog,
+    target: LowerName,
+    query_type: RecordType,
+    lookup_options: LookupOptions,
+    mut lookups: Vec<LookupControlFlow<AuthLookup>>,
+) -> LookupControlFlow<AuthLookup> {
+    if let Some(handlers) = catalog.find(&target) {
+        // Lookups are sequential so a blocker NXDOMAIN prevents a needless
+        // upstream query.
+        for handler in handlers {
+            let lookup = handler
+                .lookup(&target, query_type, None, lookup_options)
+                .await;
+
+            let is_break = lookup.is_break();
+            lookups.push(lookup);
+
+            if is_break {
+                break;
+            }
+        }
+    }
+
+    merge_lookups(lookups)
 }
 
 #[must_use]
@@ -192,4 +308,21 @@ where
     L: IntoLabel,
 {
     Name::from_labels(labels.into_iter().rev())
+}
+
+/// Creates a fully qualified [`LowerName`] from labels, in DNS order, under
+/// `origin`.
+///
+/// # Errors
+///
+/// Returns an error if the labels cannot form a name.
+pub fn append_labels(domain: &LowerName, labels: &[&str]) -> Result<LowerName, ProtoError> {
+    // `name_from_path` expects the labels in path order (top-level label
+    // first), so walk our DNS-ordered labels backwards.
+    let path = name_to_path(domain)
+        .into_iter()
+        .map(Cow::into_owned)
+        .chain(labels.iter().rev().map(|label| (*label).to_owned()));
+
+    Ok(LowerName::new(&name_from_path(path)?))
 }

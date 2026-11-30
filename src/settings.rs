@@ -98,8 +98,16 @@ impl Display for ListenerSettings {
 }
 
 #[derive(Deserialize)]
+pub struct DnsServiceSettings {
+    pub name: String,
+    pub namespace: String,
+}
+
+#[derive(Deserialize)]
 pub struct KubernetesSettings {
     pub cluster_domain: LowerName,
+    /// The `Service` that fronts this DNS server. It is used as the SOA MNAME.
+    pub dns_service: DnsServiceSettings,
 }
 
 #[derive(Deserialize)]
@@ -116,7 +124,11 @@ impl Settings {
             .add_source(File::with_name(path))
             .build()?;
 
-        config.try_deserialize()
+        let mut settings: Self = config.try_deserialize()?;
+
+        settings.kubernetes.cluster_domain.set_fqdn(true);
+
+        Ok(settings)
     }
 }
 
@@ -132,6 +144,7 @@ mod test {
             .add_source(File::with_name("examples/config.yaml"))
             .build()
             .unwrap();
+
         config.try_deserialize::<Settings>().unwrap();
     }
 }

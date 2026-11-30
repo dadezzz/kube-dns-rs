@@ -2,11 +2,14 @@ use std::sync::Arc;
 
 use hickory_server::{
     dnssec::NxProofKind,
-    proto::rr::{LowerName, Name, RecordType},
+    proto::{
+        op::ResponseCode,
+        rr::{LowerName, Name, RecordType},
+    },
     server::{Request, RequestInfo},
     zone_handler::{
-        AuthLookup, AxfrPolicy, LookupControlFlow, LookupOptions, Nsec3QueryInfo, ZoneHandler,
-        ZoneType,
+        AuthLookup, AxfrPolicy, LookupControlFlow, LookupError, LookupOptions, Nsec3QueryInfo,
+        ZoneHandler, ZoneType,
     },
 };
 use tokio::sync::RwLock;
@@ -48,8 +51,8 @@ impl ZoneHandler for BlockerZoneHandler {
         &self,
         query_name: &LowerName,
         query_type: RecordType,
-        _request_info: Option<&RequestInfo<'_>>,
-        _lookup_options: LookupOptions,
+        _: Option<&RequestInfo<'_>>,
+        _: LookupOptions,
     ) -> LookupControlFlow<AuthLookup> {
         let context = self.context.read().await;
         let lookup = context.lookup(query_name);
@@ -61,10 +64,11 @@ impl ZoneHandler for BlockerZoneHandler {
                 "query {} for {} blocked ({}) by {:?}",
                 query_type, query_name, name, urls
             );
-            return utils::break_with_nxdomain();
-        }
 
-        return LookupControlFlow::Skip;
+            LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::NXDomain)))
+        } else {
+            LookupControlFlow::Skip
+        }
     }
 
     async fn search(

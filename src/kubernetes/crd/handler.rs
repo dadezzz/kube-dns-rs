@@ -1,19 +1,17 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, net::IpAddr, sync::Arc};
 
 use hickory_server::{
     dnssec::NxProofKind,
-    proto::rr::{self, LowerName, Name, RData, Record, RecordSet, RecordType},
+    proto::rr::{LowerName, Name, RData, RecordSet, RecordType},
     server::{Request, RequestInfo},
     zone_handler::{
-        AuthLookup, AxfrPolicy, Catalog, LookupControlFlow, LookupOptions, LookupRecords,
-        Nsec3QueryInfo, ZoneHandler, ZoneType,
+        AuthLookup, AxfrPolicy, Catalog, LookupControlFlow, LookupOptions, Nsec3QueryInfo,
+        ZoneHandler, ZoneType,
     },
 };
 use tokio::sync::RwLock;
 
 use crate::{kubernetes::crd::context::KubernetesCrdContext, utils};
-
-const TTL: u32 = 30;
 
 pub struct KubernetesCrdZoneHandler {
     origin: LowerName,
@@ -61,102 +59,53 @@ impl ZoneHandler for KubernetesCrdZoneHandler {
 
         let ctx = self.context.read().await;
 
-        // Return immediately if there are no records for the query_name.
-        let Some(name_idx) = ctx.get_idx_by_name(query_name) else {
+        let allowed = allowed_indexes(&ctx, query_name, &client_ip);
+        if allowed.is_empty() {
             return LookupControlFlow::Skip;
+        }
+
+        // If no CNAME: answer directly.
+        let Some((cname_rdata, current)) = cname_target(&ctx, &allowed) else {
+            return terminal_lookup(&ctx, &allowed, query_name, query_type, lookup_options);
         };
 
-        let mut allowed_idx = name_idx
-            .iter()
-            .copied()
-            .filter(|i| {
-                let entry = &ctx.entries[*i];
-                entry.nets.iter().any(|n| n.contains_host(&client_ip))
-            })
-            .peekable();
+        let result = utils::follow_cname_chain(
+            query_name,
+            current,
+            lookup_options,
+            cname_rdata,
+            |current| {
+                let allowed = allowed_indexes(&ctx, current, &client_ip);
 
-        // If the zone contains record, but the client wasn't in the list of
-        // those allowed to accesss, then we pass the query to upstreams
-        // transparently.
-        if allowed_idx.peek().is_none() {
-            return LookupControlFlow::Skip;
-        }
-
-        let mut records_by_type = HashMap::<RecordType, RecordSet>::new();
-
-        for i in allowed_idx {
-            let entry = &ctx.entries[i];
-
-            // If the entry has a CNAME record, then we must return it and
-            // nothing else.
-            if let Some(rdata) = entry
-                .rdata
-                .get(&RecordType::CNAME)
-                .and_then(|rdata| rdata.first())
-            {
-                let record = Record::from_rdata(query_name.into(), TTL, rdata.clone());
-
-                let initial_lookup = LookupControlFlow::Continue(Ok(AuthLookup::answers(
-                    LookupRecords::Section(vec![record]),
-                    None,
-                )));
-
-                let RData::CNAME(rr::rdata::CNAME(name)) = rdata else {
-                    unreachable!("if rtype is CNAME then the rdata inside must be CNAME");
-                };
-
-                let mut name: LowerName = name.into();
-                name.set_fqdn(true);
-                let zone_handlers = self.catalog.find(&name);
-
-                let mut lookups = vec![initial_lookup];
-
-                // Drop the lock before iterating over all the CNAMEs.
-                drop(ctx);
-
-                if let Some(zhs) = zone_handlers {
-                    // We need to lookup sequentially so that if the blocker handler returns NXDOMAIN we don't
-                    // wastefully query the upstream resolver.
-                    for zh in zhs {
-                        let lookup = zh
-                            .lookup(&name, query_type, request_info, lookup_options)
-                            .await;
-
-                        let is_break = lookup.is_break();
-                        lookups.push(lookup);
-
-                        if is_break {
-                            break;
-                        }
-                    }
+                if allowed.is_empty() {
+                    // Not a CRD name visible to this client: resolve it
+                    // through the internal catalog.
+                    return utils::CnameChainStep::External;
                 }
 
-                return utils::merge_lookups(lookups);
-            }
+                if let Some((rdata, next)) = cname_target(&ctx, &allowed) {
+                    utils::CnameChainStep::Cname(rdata, next)
+                } else {
+                    utils::CnameChainStep::Terminal(terminal_lookup(
+                        &ctx,
+                        &allowed,
+                        current,
+                        query_type,
+                        lookup_options,
+                    ))
+                }
+            },
+        );
 
-            for e in entry
-                .rdata
-                .iter()
-                .filter(|d| query_type == RecordType::ANY || *d.0 == query_type)
-            {
-                records_by_type
-                    .entry(*e.0)
-                    .and_modify(|v| {
-                        utils::add_rdata_to_record_set(v, e.1.iter().cloned());
-                    })
-                    .or_insert_with(|| {
-                        utils::new_record_set(query_name, *e.0, TTL, e.1.iter().cloned())
-                    });
+        drop(ctx);
+
+        match result {
+            utils::CnameChainResult::Complete(lookup) => lookup,
+            utils::CnameChainResult::External { target, lookups } => {
+                utils::follow_external(&self.catalog, target, query_type, lookup_options, lookups)
+                    .await
             }
         }
-
-        LookupControlFlow::Continue(Ok(AuthLookup::answers(
-            LookupRecords::many(
-                lookup_options,
-                records_by_type.into_values().map(Arc::new).collect(),
-            ),
-            None,
-        )))
     }
 
     async fn search(
@@ -198,5 +147,214 @@ impl ZoneHandler for KubernetesCrdZoneHandler {
 
     fn metrics_label(&self) -> &'static str {
         "k8s_crd_resolver"
+    }
+}
+
+fn allowed_indexes(ctx: &KubernetesCrdContext, name: &LowerName, client_ip: &IpAddr) -> Vec<usize> {
+    ctx.get_idx_by_name(name).map_or_default(|indexes| {
+        indexes
+            .iter()
+            .copied()
+            .filter(|i| {
+                ctx.entries[*i]
+                    .nets
+                    .iter()
+                    .any(|net| net.contains_host(client_ip))
+            })
+            .collect()
+    })
+}
+
+/// Searches the allowed entries for a CNAME, returning its rdata and target.
+fn cname_target(ctx: &KubernetesCrdContext, indexes: &[usize]) -> Option<(RData, LowerName)> {
+    indexes.iter().find_map(|index| {
+        utils::cname_target(&ctx.entries[*index].rdata)
+            .map(|(rdata, target)| (rdata.clone(), target))
+    })
+}
+
+/// Performs the non-CNAME lookup of the entries from the CRDs.
+fn terminal_lookup(
+    ctx: &KubernetesCrdContext,
+    indexes: &[usize],
+    name: &LowerName,
+    query_type: RecordType,
+    lookup_options: LookupOptions,
+) -> LookupControlFlow<AuthLookup> {
+    let mut records = HashMap::<RecordType, RecordSet>::new();
+
+    for index in indexes {
+        utils::add_record_sets(
+            &mut records,
+            name,
+            &ctx.entries[*index].rdata,
+            query_type,
+            utils::TTL,
+        );
+    }
+
+    utils::continue_with_recordsets(lookup_options, records.into_values(), [])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::HashMap,
+        net::{IpAddr, Ipv4Addr, SocketAddr},
+        str::FromStr,
+    };
+
+    use hickory_server::{
+        net::xfer::Protocol,
+        proto::{
+            op::{LowerQuery, MessageType, Metadata, OpCode, Query, ResponseCode},
+            rr::{self, Name, RData, RecordType},
+        },
+        zone_handler::{LookupError, LookupOptions},
+    };
+    use tokio::sync::RwLock;
+
+    use super::*;
+    use crate::{kubernetes::crd::IndexableDnsRecord, utils::ipnet::IpNet};
+
+    fn entry(uid: &str, fqdn: &str, rdata: HashMap<RecordType, Vec<RData>>) -> IndexableDnsRecord {
+        IndexableDnsRecord {
+            k8s_uid: uid.to_owned(),
+            name: fqdn.parse().unwrap(),
+            rdata,
+            nets: vec![IpNet::unspecified()],
+        }
+    }
+
+    fn cname(uid: &str, fqdn: &str, target: &str) -> IndexableDnsRecord {
+        entry(
+            uid,
+            fqdn,
+            HashMap::from([(
+                RecordType::CNAME,
+                vec![RData::CNAME(rr::rdata::CNAME(
+                    Name::from_str(target).unwrap(),
+                ))],
+            )]),
+        )
+    }
+
+    fn a_record(uid: &str, fqdn: &str, address: &str) -> IndexableDnsRecord {
+        entry(
+            uid,
+            fqdn,
+            HashMap::from([(
+                RecordType::A,
+                vec![RData::A(rr::rdata::A(address.parse().unwrap()))],
+            )]),
+        )
+    }
+
+    fn handler(entries: Vec<IndexableDnsRecord>) -> KubernetesCrdZoneHandler {
+        let mut ctx = KubernetesCrdContext::default();
+        ctx.entries.extend(entries);
+        ctx.rebuild_indexes();
+
+        KubernetesCrdZoneHandler::new(Catalog::new(), Arc::new(RwLock::new(ctx)))
+    }
+
+    async fn lookup_for(
+        handler: &KubernetesCrdZoneHandler,
+        fqdn: &str,
+        query_type: RecordType,
+    ) -> LookupControlFlow<AuthLookup> {
+        handler
+            .lookup(
+                &fqdn.parse().unwrap(),
+                query_type,
+                Some(&RequestInfo::new(
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1),
+                    Protocol::Udp,
+                    &Metadata::new(0, MessageType::Query, OpCode::Query),
+                    &LowerQuery::query(Query::new()),
+                )),
+                LookupOptions::default(),
+            )
+            .await
+    }
+
+    fn records(lookup: LookupControlFlow<AuthLookup>) -> Vec<rr::Record> {
+        match lookup {
+            LookupControlFlow::Continue(Ok(lookup)) | LookupControlFlow::Break(Ok(lookup)) => {
+                lookup.iter().cloned().collect()
+            }
+            _ => panic!("expected an answer"),
+        }
+    }
+
+    #[tokio::test]
+    async fn crd_cname_chain_is_followed_to_the_end() {
+        let handler = handler(vec![
+            cname("a-uid", "a.example.com.", "b.example.com."),
+            cname("b-uid", "b.example.com.", "c.example.com."),
+            a_record("c-uid", "c.example.com.", "192.0.2.1"),
+        ]);
+
+        let records = records(lookup_for(&handler, "a.example.com.", RecordType::A).await);
+
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| record.record_type() == RecordType::CNAME)
+                .count(),
+            2
+        );
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| record.record_type() == RecordType::A)
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn crd_cname_loop_is_servfail() {
+        let handler = handler(vec![
+            cname("a-uid", "a.example.com.", "b.example.com."),
+            cname("b-uid", "b.example.com.", "a.example.com."),
+        ]);
+
+        let result = lookup_for(&handler, "a.example.com.", RecordType::A).await;
+
+        assert!(matches!(
+            result,
+            LookupControlFlow::Break(Err(LookupError::ResponseCode(ResponseCode::ServFail)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn crd_cname_to_outside_name_falls_back_to_catalog() {
+        let handler = handler(vec![cname(
+            "a-uid",
+            "a.example.com.",
+            "external.example.net.",
+        )]);
+
+        let records = records(lookup_for(&handler, "a.example.com.", RecordType::A).await);
+
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].record_type(), RecordType::CNAME);
+    }
+
+    #[tokio::test]
+    async fn crd_cname_target_respects_client_filters() {
+        let mut target = a_record("b-uid", "b.example.com.", "192.0.2.1");
+        target.nets = vec![IpNet::try_from("10.0.0.0/8".to_owned()).unwrap()];
+
+        let handler = handler(vec![
+            cname("a-uid", "a.example.com.", "b.example.com."),
+            target,
+        ]);
+
+        let records = records(lookup_for(&handler, "a.example.com.", RecordType::A).await);
+
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].record_type(), RecordType::CNAME);
     }
 }

@@ -33,13 +33,21 @@ The entry point is `src/bin/kube-dns-rs.rs`. The flow:
    blocking is active from the first query).
 5. Register zone handlers: root zone gets `KubernetesCrdZoneHandler` →
    `BlockerZoneHandler` → `ResolverZoneHandler`; the cluster domain gets
-   `KubernetesSvcZoneHandler`. A second, internal `Catalog`
-   (`k8s_crd_catalog`) is handed to `KubernetesCrdZoneHandler` so it can follow
-   CNAME targets: root zone gets `BlockerZoneHandler` → `ResolverZoneHandler`,
-   cluster domain gets `KubernetesSvcZoneHandler`. It intentionally does **not**
-   contain the CRD handler (no self-recursion, no per-client CRD leakage through
-   a CNAME), so every handler/zone added to the server catalog must be added
-   here too if it should be reachable as a CNAME target.
+   `KubernetesSvcZoneHandler`. Two internal catalogs are used for CNAME
+   chasing:
+   - `k8s_crd_catalog` (handed to `KubernetesCrdZoneHandler`): root zone gets
+     `BlockerZoneHandler` → `ResolverZoneHandler`, cluster domain gets
+     `KubernetesSvcZoneHandler`. It intentionally does **not** contain the CRD
+     handler: CRD→CRD CNAME chains are followed through the CRD context with the
+     per-client filter applied to every name, so there is no self-recursion and
+     no per-client CRD leakage through a CNAME. Every non-CRD handler/zone added
+     to the server catalog must be added here too if it should be reachable as a
+     CRD CNAME target.
+   - `k8s_svc_catalog` (handed to `KubernetesSvcZoneHandler`): root zone gets
+     `BlockerZoneHandler` → `ResolverZoneHandler`. It intentionally does **not**
+     contain the SVC or CRD handlers: in-zone CNAME chains are followed through
+     the SVC context, so this catalog is only for targets leaving the cluster
+     domain.
 6. Bind UDP + TCP sockets (port 1053 by default), then run refresher/watcher
    tasks in a `tokio::select!` until `ctrl-c`, then shut down gracefully.
 
@@ -54,15 +62,21 @@ completion before/can run alongside the server):
   `BlockerRefresher` every 48h.
 - `KubernetesCrdContext` — `HashMap<k8s-ref, DnsRecord>` + a rebuilt
   `Trie<Vec<DnsRecordData>>` index; `KubernetesCrdWatcher` syncs it.
-- `KubernetesSvcContext` — `HashMap`s of `ServiceEntry` and
-  `EndpointSliceEntry`; `KubernetesSvcWatcher` runs two watcher tasks
-  (Services + EndpointSlices).
+- `KubernetesSvcContext` — raw maps keyed by Kubernetes UID
+  (`services: HashMap<uid, IndexableService>`,
+  `endpoints: HashMap<uid, IndexableEndpointSlice>`) plus a materialized
+  `by_name` index (`HashMap<LowerName, HashMap<RecordType, Vec<RData>>>`); the
+  watcher rebuilds the index from the raw maps. EndpointSlices attach to a
+  Service by the `ownerReferences` Service UID. `KubernetesSvcWatcher` runs two
+  watcher tasks (Services + EndpointSlices) sharing one context.
 
 Zone handlers implement hickory's `ZoneHandler` trait (see any `handler.rs`).
 Shared record-set/aggregation helpers live in `src/utils/mod.rs`
-(`new_a_record_set`, `new_aaaa_record_set`, `break_with_nxdomain`,
-`continue_with_recordset`, `single_query`, `merge_lookups`, `name_to_path`).
-Domain matching uses the generic prefix trie in `src/trie.rs`.
+(`TTL`, `new_record_set`, `continue_with_recordsets`, `cname_target`,
+`cname_lookup`, `add_record_sets`, `records_to_lookup`,
+`follow_cname_chain`, `follow_external`, `single_query`, `merge_lookups`,
+`name_to_path`, `append_labels`). Domain matching uses the generic prefix trie
+in `src/utils/trie.rs`.
 
 ## Conventions & gotchas
 
@@ -74,7 +88,8 @@ Domain matching uses the generic prefix trie in `src/trie.rs`.
 - **Config**: YAML via `config` crate; structs must derive `Deserialize` (see
   `src/settings.rs`). Keep `examples/config.yaml` and
   `examples/kubernetes/configmap.yaml` config-data in sync with any schema
-  change.
+  change. `kubernetes.dns_service` identifies the Service that fronts this DNS
+  server (used as the SOA MNAME).
 - **CRDs**: the `DnsRecordCrd` type (`src/kubernetes/crd/mod.rs`) is the single
   source of truth; regenerate with
   `cargo run --bin crdgen > examples/crds/dnsrecord.yaml` after changing it.
@@ -84,20 +99,35 @@ Domain matching uses the generic prefix trie in `src/trie.rs`.
     `BlockerContext::lookup`).
   - Blocked names → `NXDOMAIN` (`break_with_nxdomain`); unknown CRD names →
     `Skip` (fall through to resolver); known-but-wrong-type → `Empty`.
-  - A CRD `CNAME` is followed by the CRD handler itself: the target is resolved
-    through the internal catalog and the `CNAME` RR is returned in the answer
-    section together with the target's records (TTL 30s). CNAME → CRD chains are
-    deliberately unsupported (targets resolve through blocker/resolver/SVC
-    only), targets must be FQDNs to match the catalog zones, the `clients:` net
-    filter applies to the queried name only, and a blocked/missing target
-    propagates its error (so the whole name becomes `NXDOMAIN`/empty `NOERROR`
-    without the `CNAME`). A `DnsRecord` cannot mix a `CNAME` with other data
-    (`KubernetesCrdError::MultipleCNAMEs`).
+  - A CRD `CNAME` is followed by the CRD handler itself: CRD→CRD targets are
+    resolved directly through the context (multi-level), other targets through
+    the internal catalog (blocker/resolver/SVC), and the `CNAME` RRs are
+    returned in the answer section together with the terminal records (TTL
+    30s). Loops return `SERVFAIL`; a blocked/missing target propagates its error
+    (so the whole name becomes `NXDOMAIN`/empty `NOERROR` without the `CNAME`).
+    The `clients:` net filter applies to every CRD name in the chain; a
+    restricted target falls through to the blocker/resolver. Targets must be
+    FQDNs to match the catalog zones. A `DnsRecord` cannot mix a `CNAME` with
+    other data (`KubernetesCrdError::MultipleCNAMEs`).
   - Don't hold a `*Context` read guard across an `.await` in a handler: tokio's
     `RwLock` is fair, so a pending watcher write blocks all later readers.
   - Headless services resolve from ready, non-terminating EndpointSlice
     endpoints; task referencing a k8s name is resolved via
-    `<endpoint>.<svc>.<ns>.svc`.
+    `<endpoint>.<svc>.<ns>.svc`. An existing headless service with no ready
+    endpoints is NODATA, not NXDOMAIN.
+  - `ExternalName` services produce a `CNAME`; the SVC handler follows the
+    chain (in-zone through the context, out-of-zone through `k8s_svc_catalog`)
+    and returns the terminal records with the CNAME, because musl libc clients
+    don't chase CNAMEs themselves. Loops return `SERVFAIL`. Named ports produce
+    `SRV` records with A/AAAA additionals.
+  - The SVC watcher only rebuilds the name index on `Apply`/`Delete` and
+    `InitDone`; `InitApply` only stores raw entries (initial list is indexed
+    once at `InitDone`). Each task clears only its own raw map on `Init`.
+    Services and EndpointSlices are keyed/removed by UID, so a delete/recreate
+    with the same name cannot inherit stale records.
+  - The cluster-domain `SOA` is served by the SVC handler at the apex; its
+    MNAME is `<name>.<namespace>.svc.<cluster_domain>` from
+    `kubernetes.dns_service`.
   - Refresher/watcher `run()` methods keep the process alive when there are no
     tasks (spawn a pending task) — don't remove that.
 - **Lifecycle**: tasks live in `JoinSet`s and are aborted on `Drop`; the binary

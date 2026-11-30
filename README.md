@@ -11,7 +11,8 @@ run as a container inside the cluster it serves.
 ## Features
 
 - **Kubernetes-native records** — watches `Services` and `EndpointSlices` in
-  every namespace and serves `A`/`AAAA` records under your cluster domain.
+  every namespace and serves `A`/`AAAA`, `SRV`, and `CNAME` (`ExternalName`)
+  records under your cluster domain.
 - **Custom `DnsRecord` CRD** — declare arbitrary `A`/`AAAA`/`CNAME` records for
   any fully qualified domain name (e.g. `example.com`) from inside Kubernetes.
   CNAME targets are followed server-side (including into the cluster domain).
@@ -32,18 +33,24 @@ cluster domain):
 | `KubernetesCrdZoneHandler` | `.` (root)         | Serves `DnsRecord` CRD entries (exact FQDN matches, A/AAAA/CNAME, TTL 30s) |
 | `BlockerZoneHandler`       | `.` (root)         | Consults block/allow lists and returns `NXDOMAIN` for blocked names        |
 | `ResolverZoneHandler`      | `.` (root)         | Forwards all remaining queries upstream over DNS-over-TLS                  |
-| `KubernetesSvcZoneHandler` | `<cluster_domain>` | Serves `Service`/`EndpointSlice` records                                   |
+| `KubernetesSvcZoneHandler` | `<cluster_domain>` | Serves `Service`/`EndpointSlice` A/AAAA/SRV/CNAME records                  |
 
 Lookup order is determined by the catalog registered in
 `src/bin/kube-dns-rs.rs`: CRD records take precedence, then blocking, then
 recursive resolution. Queries for names under the cluster domain are answered by
 the SVC handler.
 
-Because the CRD handler follows `CNAME` targets itself (see below), the binary
-builds a **second, internal catalog** holding only the blocker, resolver and
-SVC handlers (`k8s_crd_catalog` in `src/bin/kube-dns-rs.rs`). The CRD handler is
-deliberately absent from it — it can neither re-enter itself nor expose one
-client's CRD records to another client's CNAME lookup.
+Because both the CRD and SVC handlers follow `CNAME` targets themselves (see
+below), the binary builds two internal catalogs:
+
+- `k8s_crd_catalog` — root: blocker + resolver, cluster domain: SVC handler.
+  Handed to the CRD handler so its CNAME targets can land in the cluster
+  domain. The CRD handler is deliberately absent from it: no self-recursion and
+  no per-client CRD leakage through a CNAME.
+- `k8s_svc_catalog` — root: blocker + resolver. Handed to the SVC handler for
+  CNAME targets that leave the cluster domain. It does not contain the SVC
+  handler because in-zone chains are followed through the SVC context, so there
+  is no recursion.
 
 ### Service / EndpointSlice records
 
@@ -61,8 +68,23 @@ cluster domain with the scheme:
 - Endpoint-slice targets that reference Kubernetes deployments are resolved by
   their `<endpoint>.<service>.<namespace>.svc` name; external targets provide
   addresses directly.
-- Port information from EndpointSlices is also tracked (SRV support is planned —
-  the pattern is sketched in `src/kubernetes/svc/handler.rs`).
+- `ExternalName` services resolve to a `CNAME` pointing at `spec.externalName`.
+  The handler follows CNAME chains to the terminal records, because some libcs
+  (musl in particular) expect the server to do that instead of chasing the
+  CNAME themselves. In-zone chains are resolved through the SVC context;
+  out-of-zone targets go through the blocker and recursive resolver.
+- Named ports produce `SRV` records:
+  `<port>.<protocol>.<service>.<namespace>.svc.<cluster-domain>`. For a
+  `clusterIP` service the target is the service name and the port is the
+  service port; for a headless service each ready endpoint becomes an SRV
+  target with the EndpointSlice port. The `A`/`AAAA` records of the targets are
+  included in the additional section.
+- `ANY` queries return every record type available at the name.
+- An existing service with no ready endpoints is answered with an empty
+  `NOERROR` (NODATA), not `NXDOMAIN`. Unknown names in the cluster domain are
+  `NXDOMAIN`, and `NXDOMAIN` answers carry the zone `SOA`.
+- The zone `SOA` MNAME points at the `Service` configured in
+  `kubernetes.dns_service`; names are lowercased and compared case-insensitively.
 
 ### The `DnsRecord` CRD
 
@@ -109,13 +131,12 @@ declare two `CNAME`s); the watcher rejects such objects with
 Unlike a plain authoritative server, the CRD handler **follows the target
 itself** and returns the `CNAME` together with whatever the target resolves to:
 
-- The target is looked up in the internal catalog, so it can be a name under the
-  cluster domain (served by the SVC handler) or any external name (served by the
-  blocker and then the recursive resolver).
-- The target is **not** resolved through other `DnsRecord`s. A chain such as
-  `a.example.com CNAME b.example.com`, where `b` is itself a `DnsRecord`, resolves
-  upstream and therefore fails; point the CNAME at the real `A`/`AAAA` name
-  instead.
+- A target that is itself a `DnsRecord` is resolved directly through the CRD
+  context, so multi-level chains such as `a.example.com CNAME b.example.com`
+  (where `b` is also a `DnsRecord`) work. Other targets go through the internal
+  catalog, so they can be names under the cluster domain (served by the SVC
+  handler) or external names (blocker, then recursive resolver).
+- CNAME loops are detected and answered with `SERVFAIL`.
 - The original query type is propagated to the target lookup (`A`, `AAAA`, `ANY`,
   …), and the `CNAME` RR is added to the answer section alongside the target's
   records, all with TTL 30s.
@@ -124,8 +145,9 @@ itself** and returns the `CNAME` together with whatever the target resolves to:
   whole queried name is answered with `NXDOMAIN`; if the upstream resolver
   reports a non-NXDOMAIN failure, the name is answered with an empty `NOERROR`.
   In both cases the `CNAME` RR itself is not returned.
-- The `clients:` network filter applies to the queried name only; the target is
-  resolved without per-client restrictions.
+- The `clients:` network filter applies to every `DnsRecord` name in the CNAME
+  chain; a target that is not visible to the client is resolved as if it were
+  not a CRD record (it falls through to the blocker/resolver).
 - Write the target as a fully qualified name **with a trailing dot**. A relative
   target never matches the root or the cluster-domain zone in the internal
   catalog, so it is looked up upstream instead of being resolved against the
@@ -169,6 +191,9 @@ blocker:
     # ...
 kubernetes:
   cluster_domain: k8s.zarantonello.dev
+  dns_service:
+    name: kube-dns-rs
+    namespace: kube-dns-rs
 listeners:
   tcp: "[::]:1053"
   udp: "[::]:1053"

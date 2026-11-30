@@ -17,12 +17,12 @@ use hickory_server::{
 
 use crate::{init, settings::UpstreamSettings, utils};
 
-pub struct ResolverZoneHandler {
+pub struct Handler {
     origin: LowerName,
     pub resolver: Arc<Resolver<TokioRuntimeProvider>>,
 }
 
-impl ResolverZoneHandler {
+impl Handler {
     #[must_use]
     pub fn new(upstreams: &[UpstreamSettings], tls_client: rustls::ClientConfig) -> Self {
         let upstreams = init::configure_upstreams(upstreams);
@@ -48,7 +48,7 @@ impl ResolverZoneHandler {
 }
 
 #[async_trait::async_trait]
-impl ZoneHandler for ResolverZoneHandler {
+impl ZoneHandler for Handler {
     fn zone_type(&self) -> ZoneType {
         ZoneType::External
     }
