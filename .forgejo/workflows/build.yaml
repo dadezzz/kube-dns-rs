@@ -5,7 +5,7 @@ concurrency:
 jobs:
   build:
     container:
-      image: git.zarantonello.dev/infra/ci-podman:v2026.12.04.2@sha256:04bef49f33de187f6e983efe24535bc81a53abc452c1515ec30e92a46081b529
+      image: git.zarantonello.dev/infra/ci-podman:v2026.12.07.1@sha256:fac3b7a7cedfb56ac8c6e1c98978e04ae4071cadcaf1fb603e33f59fb73ed31b
       volumes:
         - forgejo-runner-cache-podman:/var/lib/containers/storage
     env:
