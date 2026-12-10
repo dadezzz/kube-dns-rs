@@ -5,7 +5,7 @@ concurrency:
 jobs:
   check-biome:
     container:
-      image: git.zarantonello.dev/infra/ci-biome:v2026.12.05.1@sha256:1cb248e43d251487f0875408ee97c1d69d1aa4fac44b13c2e08b35e67f6a83a9
+      image: git.zarantonello.dev/infra/ci-biome:v2026.12.10.1@sha256:083946c5e25978adebb860cf421387c72fb4fc8d182c8743cea216dc8fb25933
     name: Check files with biome
     runs-on: srv-generic
     steps:
