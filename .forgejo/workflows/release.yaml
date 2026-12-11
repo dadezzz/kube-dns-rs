@@ -6,7 +6,7 @@ concurrency:
 jobs:
   release:
     container:
-      image: git.zarantonello.dev/infra/ci-semantic-release:v2026.12.05.1@sha256:1560b15e46b9b7bb0676c632ae6fbb7bfcf2b2049adc2a60028336aa034c5298
+      image: git.zarantonello.dev/infra/ci-semantic-release:v2026.12.10.1@sha256:ad5f4f29fddd543fb1b66b0a16cfa2817623447257fd40bb3adafae65827eadd
     name: Generate next release tag
     runs-on: srv-generic
     steps:
