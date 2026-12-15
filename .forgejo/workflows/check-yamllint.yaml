@@ -5,7 +5,7 @@ concurrency:
 jobs:
   check-yamllint:
     container:
-      image: git.zarantonello.dev/infra/ci-yamllint:v2026.12.12.1@sha256:293483c27d302e07581138c870f050b7c41415d2fe6deb4b1067b956ed65a58d
+      image: git.zarantonello.dev/infra/ci-yamllint:v2026.12.15.1@sha256:ec419f3c6058ed68b841f6ac05db7e674068b223aac2a45a141c65d4a9066845
     name: Lint yaml files
     runs-on: srv-generic
     steps:
