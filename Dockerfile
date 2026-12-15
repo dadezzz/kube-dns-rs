@@ -1,4 +1,4 @@
-FROM git.zarantonello.dev/infra/ci-rust:v2026.12.13.1@sha256:4a142116ae61c6e728245c3e251801cee5fef4741cd744927bc4dc3efa71a2dd AS builder
+FROM git.zarantonello.dev/infra/ci-rust:v2026.12.14.1@sha256:bf74addf0dff6b16be3bc523aa69ca68899ccd71514a4b2f045aa6f459381ea7 AS builder
 
 WORKDIR /srv
 
