@@ -1,7 +1,7 @@
 services:
   workspace:
     entrypoint: sleep infinity
-    image: git.zarantonello.dev/infra/ci-rust:v2026.12.18.1@sha256:9e7a2a62d29d64e0102cab259ca622f27dee58d237018e54d09e485aa4ef6bfe
+    image: git.zarantonello.dev/infra/ci-rust:v2026.12.21.1@sha256:af076b5f64d74b0551e825428970b8f1549e6d8b7e558faa48a455669bcceb50
     ports:
       - 1053:1053/tcp
       - 1053:1053/udp
