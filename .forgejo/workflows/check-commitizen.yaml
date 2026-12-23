@@ -5,7 +5,7 @@ concurrency:
 jobs:
   check-commitizen:
     container:
-      image: git.zarantonello.dev/infra/ci-commitizen:v2026.12.21.1@sha256:0c57faa77da14ebe57fdcd8b74eca13a06ddce634b1649319a497e28ab8db499
+      image: git.zarantonello.dev/infra/ci-commitizen:v2026.12.22.1@sha256:9014dc51c34cee06754fc36ba04b55e67d2f6045464e26801e95d6bfb70c7be5
     name: Check the PR title
     runs-on: srv-generic
     steps:
