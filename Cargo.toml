@@ -25,7 +25,7 @@ rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs
 schemars = "1.2.3"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-thiserror = "2.0.21"
+thiserror = "2.0.24"
 tokio = { version = "1.55.0", default-features = false, features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["ansi", "fmt", "std"] }
