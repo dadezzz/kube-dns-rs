@@ -27,7 +27,7 @@ jobs:
           ${{ vars.PI_SETTINGS_JSON }}
           EOF
       - name: Generate response
-        uses: https://git.zarantonello.dev/projects/forgejo-agent@f727293d356f47b06da6fe7a7b28250bff7c6137 # v1.11.37
+        uses: https://git.zarantonello.dev/projects/forgejo-agent@8f2f4b8cf3908bdea460fa7cc578d8e1b8749ea1 # v1.11.38
         with:
           auth-token: ${{ secrets.CI_BOT_TOKEN }}
           auth-username: ci-bot
