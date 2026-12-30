@@ -96,14 +96,8 @@ fn start_k8s_crd(
 async fn run() -> Result<(), init::Error> {
     init::start_logger();
 
-    rustls::crypto::aws_lc_rs::default_provider()
-        .install_default()
-        .unwrap();
-    let tls_root_store =
-        rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let tls_client = rustls::ClientConfig::builder()
-        .with_root_certificates(tls_root_store)
-        .with_no_client_auth();
+    let crypto_provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let tls_client = init::load_tls_client_config(crypto_provider.clone())?;
 
     let args = Args::parse();
 
@@ -144,7 +138,7 @@ async fn run() -> Result<(), init::Error> {
     catalog.upsert(settings.kubernetes.cluster_domain, vec![k8s_svc_handler]);
 
     let mut server = hickory_server::Server::new(catalog);
-    init::bind_listeners(&mut server, &settings.listeners).await?;
+    init::bind_listeners(&mut server, crypto_provider, &settings.listeners).await?;
 
     tokio::select! {
         _ = blocker_refresher.run() =>(),

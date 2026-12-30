@@ -3,7 +3,8 @@ use std::{path::Path, sync::Arc, time::Duration};
 use hickory_resolver::config::{ConnectionConfig, NameServerConfig};
 use kube::Client;
 use rustls::{
-    ServerConfig,
+    ClientConfig, RootCertStore, ServerConfig,
+    crypto::CryptoProvider,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
 use tokio::net::{TcpListener, UdpSocket};
@@ -56,7 +57,20 @@ pub fn load_settings(file: &str) -> Result<Settings, Error> {
     Ok(settings)
 }
 
+pub fn load_tls_client_config(crypto_provider: Arc<CryptoProvider>) -> Result<ClientConfig, Error> {
+    let root_store = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+
+    let client_config = ClientConfig::builder_with_provider(crypto_provider)
+        .with_safe_default_protocol_versions()
+        .map_err(Error::RustlsConfig)?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+
+    Ok(client_config)
+}
+
 fn load_tls_server_config(
+    crypto_provider: Arc<CryptoProvider>,
     tls_cert_file: &Path,
     tls_key_file: &Path,
 ) -> Result<ServerConfig, Error> {
@@ -67,7 +81,9 @@ fn load_tls_server_config(
 
     let tls_key = PrivateKeyDer::from_pem_file(tls_key_file).map_err(Error::LoadPemFile)?;
 
-    ServerConfig::builder()
+    ServerConfig::builder_with_provider(crypto_provider)
+        .with_safe_default_protocol_versions()
+        .map_err(Error::RustlsConfig)?
         .with_no_client_auth()
         .with_single_cert(tls_cert_chain, tls_key)
         .map_err(Error::RustlsConfig)
@@ -75,6 +91,7 @@ fn load_tls_server_config(
 
 pub async fn bind_listeners<T: hickory_server::server::RequestHandler>(
     server: &mut hickory_server::Server<T>,
+    tls_crypto_provider: Arc<CryptoProvider>,
     listeners: &[ListenerSettings],
 ) -> Result<(), Error> {
     for l in listeners {
@@ -103,7 +120,11 @@ pub async fn bind_listeners<T: hickory_server::server::RequestHandler>(
                     .await
                     .map_err(Error::BindListener)?;
 
-                let tls_config = load_tls_server_config(tls_cert_file, tls_key_file)?;
+                let tls_config = load_tls_server_config(
+                    tls_crypto_provider.clone(),
+                    tls_cert_file,
+                    tls_key_file,
+                )?;
 
                 server
                     .register_tls_listener_with_tls_config(
@@ -125,7 +146,11 @@ pub async fn bind_listeners<T: hickory_server::server::RequestHandler>(
                     .await
                     .map_err(Error::BindListener)?;
 
-                let tls_config = load_tls_server_config(tls_cert_file, tls_key_file)?;
+                let tls_config = load_tls_server_config(
+                    tls_crypto_provider.clone(),
+                    tls_cert_file,
+                    tls_key_file,
+                )?;
 
                 server
                     .register_https_listener_with_tls_config(
@@ -147,7 +172,11 @@ pub async fn bind_listeners<T: hickory_server::server::RequestHandler>(
                     .await
                     .map_err(Error::BindListener)?;
 
-                let tls_config = load_tls_server_config(tls_cert_file, tls_key_file)?;
+                let tls_config = load_tls_server_config(
+                    tls_crypto_provider.clone(),
+                    tls_cert_file,
+                    tls_key_file,
+                )?;
 
                 server
                     .register_quic_listener_and_tls_config(
@@ -168,7 +197,11 @@ pub async fn bind_listeners<T: hickory_server::server::RequestHandler>(
                     .await
                     .map_err(Error::BindListener)?;
 
-                let tls_config = load_tls_server_config(tls_cert_file, tls_key_file)?;
+                let tls_config = load_tls_server_config(
+                    tls_crypto_provider.clone(),
+                    tls_cert_file,
+                    tls_key_file,
+                )?;
 
                 server
                     .register_h3_listener_with_tls_config(
