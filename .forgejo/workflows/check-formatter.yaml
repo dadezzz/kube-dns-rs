@@ -6,13 +6,14 @@ jobs:
   check:
     container:
       image: git.zarantonello.dev/infra/ci-rust:v2026.12.29.1@sha256:5c16a657c2a734023140594b750d248485de8ccebba652cbc420527709afc7dd
-    name: Check with formatters
+    name: Run cargo fmt
     runs-on: srv-generic
     steps:
       - name: Clone the repository
-        run: |
-          git clone --filter=blob:none --no-checkout https://${{ forge.token }}:x-oauth-basic@git.zarantonello.dev/${{ forge.repository }} ${{ forge.workspace }};
-          git checkout --quiet ${{ forge.sha }};
+        uses: https://git.zarantonello.dev/infra/ci/actions/git/checkout@d8382fac027493d140c08225238737b47a2a0e92 # v2026.12.19
+        with:
+          auth-token: ${{ forge.token }}
+          auth-user: ci-bot
       - name: Run formatter
         run: cargo fmt --check
 

@@ -1,3 +1,9 @@
+concurrency:
+  cancel-in-progress: false
+  group: ${{ forge.ref }}-${{ forge.workflow }}
+
+enable-openid-connect: true
+
 jobs:
   respond:
     container:
@@ -9,8 +15,13 @@ jobs:
         - forgejo-runner-cache-cargo-registry:/usr/local/cargo/registry
         - forgejo-runner-cache-projects-kube-dns-rs:/target
     name: LLM Bot response generation
-    runs-on: srv-home
+    runs-on: srv-generic
     steps:
+      - id: token
+        name: Get ID token
+        uses: https://git.zarantonello.dev/infra/ci/actions/token@d8382fac027493d140c08225238737b47a2a0e92 # v2026.12.19
+        with:
+          audience: u:5:7f50385f-d6a3-4d93-bb7d-22be4dc1455b
       - name: Configure pi
         run: |
           mkdir -p ~/.pi/agent/
@@ -29,10 +40,10 @@ jobs:
       - name: Generate response
         uses: https://git.zarantonello.dev/projects/forgejo-agent@ac69d18ae8faac46cc7d69be083b95e115b7ad01 # v1.11.40
         with:
-          auth-token: ${{ secrets.CI_BOT_TOKEN }}
+          auth-token: ${{ steps.token.outputs.token }}
           auth-username: ci-bot
-          git-author: CI [bot]
-          git-email: ci-bot@git.zarantonello.dev
+          git-author: ${{ vars.CI_BOT_GIT_NAME }}
+          git-email: ${{ vars.CI_BOT_GIT_EMAIL }}
 
 name: forgejo-agent
 

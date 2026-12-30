@@ -1,7 +1,8 @@
 concurrency:
-  # Pushing a new release on main would cancel the job that pushed it.
-  cancel-in-progress: false
+  cancel-in-progress: true
   group: ${{ forge.ref }}-${{ forge.workflow }}
+
+enable-openid-connect: true
 
 jobs:
   release:
@@ -10,16 +11,24 @@ jobs:
     name: Generate next release tag
     runs-on: srv-generic
     steps:
+      - id: token
+        name: Get ID token
+        uses: https://git.zarantonello.dev/infra/ci/actions/token@d8382fac027493d140c08225238737b47a2a0e92 # v2026.12.19
+        with:
+          audience: u:5:7f50385f-d6a3-4d93-bb7d-22be4dc1455b
       - name: Clone the repository
-        run: |
-          git clone --filter=blob:none --no-checkout https://${{ secrets.CI_BOT_TOKEN }}:x-oauth-basic@git.zarantonello.dev/${{ forge.repository }} ${{ forge.workspace }};
-          git checkout --quiet ${{ forge.sha }};
+        uses: https://git.zarantonello.dev/infra/ci/actions/git/checkout@d8382fac027493d140c08225238737b47a2a0e92 # v2026.12.19
+        with:
+          auth-token: ${{ steps.token.outputs.token }}
+          auth-user: ci-bot
+          git-email: ${{ vars.CI_BOT_GIT_EMAIL }}
+          git-name: ${{ vars.CI_BOT_GIT_NAME }}
       - env:
-          FORGEJO_API_TOKEN: ${{ secrets.CI_BOT_TOKEN }}
-          GIT_AUTHOR_EMAIL: ci-bot@git.zarantonello.dev
-          GIT_AUTHOR_NAME: CI [bot]
-          GIT_COMMITTER_EMAIL: ci-bot@git.zarantonello.dev
-          GIT_COMMITTER_NAME: CI [bot]
+          FORGEJO_API_TOKEN: ${{ steps.token.outputs.token }}
+          GIT_AUTHOR_EMAIL: ${{ vars.CI_BOT_GIT_EMAIL }}
+          GIT_AUTHOR_NAME: ${{ vars.CI_BOT_GIT_NAME }}
+          GIT_COMMITTER_EMAIL: ${{ vars.CI_BOT_GIT_EMAIL }}
+          GIT_COMMITTER_NAME: ${{ vars.CI_BOT_GIT_NAME }}
         name: Run semantic-release
         run: semantic-release
 

@@ -1,10 +1,16 @@
 {
   "customizations": {
     "vscode": {
-      "extensions": ["rust-lang.rust-analyzer", "tamasfe.even-better-toml"]
+      "extensions": ["rust-lang.rust-analyzer", "tamasfe.even-better-toml"],
+      "settings": {
+        "terminal.integrated.defaultProfile.linux": "bash"
+      }
     }
   },
   "dockerComposeFile": "docker-compose.yaml",
+  "features": {
+    "ghcr.io/devcontainers/features/common-utils": {}
+  },
   "service": "workspace",
   "workspaceFolder": "/workspace"
 }

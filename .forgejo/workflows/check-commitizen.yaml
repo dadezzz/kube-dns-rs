@@ -10,7 +10,9 @@ jobs:
     runs-on: srv-generic
     steps:
       - name: Run commitizen
-        run: cz check --message '${{ forge.event.pull_request.title }}' >> $FORGEJO_STEP_SUMMARY
+        uses: https://git.zarantonello.dev/infra/ci/actions/commitizen@d8382fac027493d140c08225238737b47a2a0e92 # v2026.12.19
+        with:
+          message: ${{ forge.event.pull_request.title }}
 
 name: check-commitizen.yaml
 

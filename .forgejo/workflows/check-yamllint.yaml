@@ -10,11 +10,12 @@ jobs:
     runs-on: srv-generic
     steps:
       - name: Clone the repository
-        run: |
-          git clone --filter=blob:none --no-checkout https://${{ forge.token }}:x-oauth-basic@git.zarantonello.dev/${{ forge.repository }} ${{ forge.workspace }};
-          git checkout --quiet ${{ forge.sha }};
+        uses: https://git.zarantonello.dev/infra/ci/actions/git/checkout@d8382fac027493d140c08225238737b47a2a0e92 # v2026.12.19
+        with:
+          auth-token: ${{ forge.token }}
+          auth-user: ci-bot
       - name: Run yamllint
-        run: yamllint -f parsable . >> $FORGEJO_STEP_SUMMARY
+        uses: https://git.zarantonello.dev/infra/ci/actions/yamllint@d8382fac027493d140c08225238737b47a2a0e92 # v2026.12.19
 
 name: check-yamllint.yaml
 

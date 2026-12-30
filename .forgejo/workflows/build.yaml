@@ -2,6 +2,8 @@ concurrency:
   cancel-in-progress: true
   group: ${{ forge.ref }}-${{ forge.workflow }}
 
+enable-openid-connect: true
+
 jobs:
   build:
     container:
@@ -9,26 +11,41 @@ jobs:
       volumes:
         - forgejo-runner-cache-podman:/var/lib/containers/storage
     env:
-      IMAGE: git.zarantonello.dev/${{ forge.repository }}:${{ forge.ref_name }}
+      IMAGE: git.zarantonello.dev/${{ forge.repository }}
     name: Build the container
-    runs-on: srv-generic
+    runs-on: srv-home
     steps:
+      - id: token
+        name: Get ID token
+        uses: https://git.zarantonello.dev/infra/ci/actions/token@d8382fac027493d140c08225238737b47a2a0e92 # v2026.12.19
+        with:
+          audience: u:5:ad3fb3b4-e9b5-4c73-be58-2c5536679c5a
       - name: Clone the repository
-        run: |
-          git clone --filter=blob:none --no-checkout https://${{ forge.token }}:x-oauth-basic@git.zarantonello.dev/${{ forge.repository }} ${{ forge.workspace }};
-          git checkout --quiet ${{ forge.sha }};
+        uses: https://git.zarantonello.dev/infra/ci/actions/git/checkout@d8382fac027493d140c08225238737b47a2a0e92 # v2026.12.19
+        with:
+          auth-token: ${{ forge.token }}
+          auth-user: ci-bot
       - name: Login to the container registry
-        run: podman login git.zarantonello.dev -u ci-bot -p ${{ secrets.CI_BOT_REGISTRY_TOKEN }}
+        uses: https://git.zarantonello.dev/infra/ci/actions/podman/login@d8382fac027493d140c08225238737b47a2a0e92 # v2026.12.19
+        with:
+          auth-token: ${{ steps.token.outputs.token }}
+          auth-user: ci-bot
+          registry: git.zarantonello.dev
       - name: Build the container image
         run: |
-          podman build --network=host \
+          podman build --network=host --jobs=2 \
             --annotation org.opencontainers.image.source="https://git.zarantonello.dev/${{ forge.repository }}" \
             --annotation org.opencontainers.image.url="https://git.zarantonello.dev/${{ forge.repository }}" \
             --annotation org.opencontainers.image.revision="${{ forge.sha }}" \
             --annotation org.opencontainers.image.version="${{ forge.ref_name }}" \
             --tag ${{ env.IMAGE }} .
       - name: Push the container image
-        run: podman push ${{ env.IMAGE }}
+        uses: https://git.zarantonello.dev/infra/ci/actions/podman/push@d8382fac027493d140c08225238737b47a2a0e92 # v2026.12.19
+        with:
+          image: ${{ env.IMAGE }}
+          tags: >-
+            ${{ forge.ref_name }}
+            latest
 
 name: build.yaml
 
