@@ -5,7 +5,7 @@ concurrency:
 jobs:
   check:
     container:
-      image: git.zarantonello.dev/infra/ci-rust:v2026.12.29.1@sha256:5c16a657c2a734023140594b750d248485de8ccebba652cbc420527709afc7dd
+      image: git.zarantonello.dev/infra/ci-rust:v2026.12.30.2@sha256:a07a1b9e6e41d82e9a2c1dd0ab24d781af2b394783aeb59b7fb67153d90e50e4
     name: Run cargo fmt
     runs-on: srv-generic
     steps:
