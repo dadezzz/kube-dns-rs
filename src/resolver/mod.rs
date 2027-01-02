@@ -24,8 +24,8 @@ pub struct Handler {
 
 impl Handler {
     #[must_use]
-    pub fn new(upstreams: &[UpstreamSettings], tls_client: rustls::ClientConfig) -> Self {
-        let upstreams = init::configure_upstreams(upstreams);
+    pub fn new(upstream_settings: &UpstreamSettings, tls_client: rustls::ClientConfig) -> Self {
+        let upstreams = init::configure_upstreams(&upstream_settings.servers);
         let config = ResolverConfig::from_parts(None, Vec::new(), upstreams);
 
         let mut options = ResolverOpts::default();
@@ -33,6 +33,9 @@ impl Handler {
         options.cache_size = 500;
         options.use_hosts_file = ResolveHosts::Never;
         options.validate = true; // Validate using hickory default trust anchors.
+        options.attempts = upstream_settings.attempts;
+        options.ip_strategy = upstream_settings.ip_strategy;
+        options.server_ordering_strategy = upstream_settings.ordering_strategy;
 
         let resolver = Resolver::builder_with_config(config, TokioRuntimeProvider::new())
             .with_options(options)

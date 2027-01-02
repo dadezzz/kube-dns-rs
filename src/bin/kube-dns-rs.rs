@@ -30,14 +30,14 @@ async fn start_blocker(
     let mut refresher =
         BlockerRefresher::new(ctx.clone(), tls_client, resolver_handler.resolver.clone());
 
-    for block_list_url in &settings.blocker.blocklist_urls {
+    for block_list_url in &settings.blocker.blocklists {
         refresher
             .add_block_list(block_list_url)
             .await
             .map_err(init::Error::DownloadList)?;
     }
 
-    for allow_list_url in &settings.blocker.allowlist_urls {
+    for allow_list_url in &settings.blocker.allowlists {
         refresher
             .add_allow_list(allow_list_url)
             .await
@@ -67,8 +67,8 @@ fn start_k8s_svc(
         catalog,
         ctx,
         k8s_domain,
-        &settings.kubernetes.dns_service.namespace,
-        &settings.kubernetes.dns_service.name,
+        &settings.kubernetes.service.namespace,
+        &settings.kubernetes.service.name,
     );
 
     (handler, watcher)
@@ -105,7 +105,7 @@ async fn run() -> Result<(), init::Error> {
     let k8s_client = init::load_kubernetes().await?;
 
     let resolver_handler = Arc::new(resolver::Handler::new(
-        &settings.upstreams,
+        &settings.upstream,
         tls_client.clone(),
     ));
 

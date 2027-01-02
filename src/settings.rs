@@ -1,18 +1,19 @@
 use std::{fmt::Display, net::SocketAddr, path::PathBuf};
 
 use config::{Config, ConfigError, File};
+use hickory_resolver::config::{LookupIpStrategy, ServerOrderingStrategy};
 use hickory_server::proto::rr::LowerName;
 use serde::Deserialize;
 
 #[derive(Deserialize)]
 pub struct BlockerSettings {
-    pub allowlist_urls: Vec<String>,
-    pub blocklist_urls: Vec<String>,
+    pub allowlists: Vec<String>,
+    pub blocklists: Vec<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "type")]
-pub enum UpstreamSettings {
+pub enum UpstreamServer {
     UDP {
         addr: SocketAddr,
         trust_negative_responses: bool,
@@ -47,7 +48,7 @@ pub enum UpstreamSettings {
 
 #[derive(Deserialize)]
 #[serde(tag = "type")]
-pub enum ListenerSettings {
+pub enum Listener {
     UDP {
         addr: SocketAddr,
     },
@@ -84,21 +85,21 @@ pub enum ListenerSettings {
     },
 }
 
-impl Display for ListenerSettings {
+impl Display for Listener {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ListenerSettings::UDP { addr } => f.write_fmt(format_args!("UDP on {addr}")),
-            ListenerSettings::TCP { addr, .. } => f.write_fmt(format_args!("TCP on {addr}")),
-            ListenerSettings::TLS { addr, .. } => f.write_fmt(format_args!("TLS on {addr}")),
-            ListenerSettings::HTTPS { addr, .. } => f.write_fmt(format_args!("HTTPS on {addr}")),
-            ListenerSettings::QUIC { addr, .. } => f.write_fmt(format_args!("QUIC on {addr}")),
-            ListenerSettings::HTTP3 { addr, .. } => f.write_fmt(format_args!("HTTP3 on {addr}")),
+            Listener::UDP { addr } => f.write_fmt(format_args!("UDP on {addr}")),
+            Listener::TCP { addr, .. } => f.write_fmt(format_args!("TCP on {addr}")),
+            Listener::TLS { addr, .. } => f.write_fmt(format_args!("TLS on {addr}")),
+            Listener::HTTPS { addr, .. } => f.write_fmt(format_args!("HTTPS on {addr}")),
+            Listener::QUIC { addr, .. } => f.write_fmt(format_args!("QUIC on {addr}")),
+            Listener::HTTP3 { addr, .. } => f.write_fmt(format_args!("HTTP3 on {addr}")),
         }
     }
 }
 
 #[derive(Deserialize)]
-pub struct DnsServiceSettings {
+pub struct Service {
     pub name: String,
     pub namespace: String,
 }
@@ -107,15 +108,23 @@ pub struct DnsServiceSettings {
 pub struct KubernetesSettings {
     pub cluster_domain: LowerName,
     /// The `Service` that fronts this DNS server. It is used as the SOA MNAME.
-    pub dns_service: DnsServiceSettings,
+    pub service: Service,
+}
+
+#[derive(Deserialize)]
+pub struct UpstreamSettings {
+    pub servers: Vec<UpstreamServer>,
+    pub attempts: usize,
+    pub ordering_strategy: ServerOrderingStrategy,
+    pub ip_strategy: LookupIpStrategy,
 }
 
 #[derive(Deserialize)]
 pub struct Settings {
     pub blocker: BlockerSettings,
     pub kubernetes: KubernetesSettings,
-    pub listeners: Vec<ListenerSettings>,
-    pub upstreams: Vec<UpstreamSettings>,
+    pub listeners: Vec<Listener>,
+    pub upstream: UpstreamSettings,
 }
 
 impl Settings {

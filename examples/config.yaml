@@ -1,7 +1,7 @@
 blocker:
-  allowlist_urls:
+  allowlists:
     - https://badblock.celenity.dev/wildcards-star/push_whitelist.txt
-  blocklist_urls:
+  blocklists:
     - https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/wildcard/dyndns.txt
     - https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/wildcard/fake-onlydomains.txt
     - https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/wildcard/gambling.txt
@@ -14,7 +14,7 @@ blocker:
     - https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/wildcard/tif.txt
 kubernetes:
   cluster_domain: k8s.zarantonello.dev
-  dns_service:
+  service:
     name: kube-dns-rs
     namespace: kube-dns-rs
 listeners:
@@ -23,20 +23,24 @@ listeners:
   - addr: "[::]:1053"
     timeout: 10
     type: TCP
-upstreams:
-  - addr: 9.9.9.9:853
-    hostname: dns.quad9.net
-    trust_negative_responses: true
-    type: QUIC
-  - addr: 149.112.112.112:853
-    hostname: dns.quad9.net
-    trust_negative_responses: true
-    type: QUIC
-  - addr: 1.1.1.1:853
-    hostname: one.one.one.one
-    trust_negative_responses: true
-    type: QUIC
-  - addr: 1.0.0.1:853
-    hostname: one.one.one.one
-    trust_negative_responses: true
-    type: QUIC
+upstream:
+  attempts: 2
+  ip_strategy: Ipv6AndIpv4
+  ordering_strategy: QueryStatistics
+  servers:
+    - addr: 9.9.9.9:853
+      hostname: dns.quad9.net
+      trust_negative_responses: true
+      type: QUIC
+    - addr: 149.112.112.112:853
+      hostname: dns.quad9.net
+      trust_negative_responses: true
+      type: QUIC
+    - addr: 1.1.1.1:853
+      hostname: one.one.one.one
+      trust_negative_responses: true
+      type: TLS
+    - addr: 1.0.0.1:853
+      hostname: one.one.one.one
+      trust_negative_responses: true
+      type: TLS

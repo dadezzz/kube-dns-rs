@@ -17,7 +17,7 @@ use tracing_subscriber::{
 
 use crate::{
     blocker,
-    settings::{ListenerSettings, Settings, UpstreamSettings},
+    settings::{Listener, Settings, UpstreamServer},
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -92,25 +92,25 @@ fn load_tls_server_config(
 pub async fn bind_listeners<T: hickory_server::server::RequestHandler>(
     server: &mut hickory_server::Server<T>,
     tls_crypto_provider: Arc<CryptoProvider>,
-    listeners: &[ListenerSettings],
+    listeners: &[Listener],
 ) -> Result<(), Error> {
     for l in listeners {
         match l {
-            ListenerSettings::UDP { addr } => {
+            Listener::UDP { addr } => {
                 let socket = UdpSocket::bind(addr.to_owned())
                     .await
                     .map_err(Error::BindListener)?;
 
                 server.register_socket(socket);
             }
-            ListenerSettings::TCP { addr, timeout } => {
+            Listener::TCP { addr, timeout } => {
                 let listener = TcpListener::bind(addr.to_owned())
                     .await
                     .map_err(Error::BindListener)?;
 
                 server.register_listener(listener, Duration::from_secs(*timeout), 32);
             }
-            ListenerSettings::TLS {
+            Listener::TLS {
                 addr,
                 timeout,
                 tls_cert_file,
@@ -134,7 +134,7 @@ pub async fn bind_listeners<T: hickory_server::server::RequestHandler>(
                     )
                     .map_err(Error::BindListener)?;
             }
-            ListenerSettings::HTTPS {
+            Listener::HTTPS {
                 addr,
                 timeout,
                 tls_cert_file,
@@ -162,7 +162,7 @@ pub async fn bind_listeners<T: hickory_server::server::RequestHandler>(
                     )
                     .map_err(Error::BindListener)?;
             }
-            ListenerSettings::QUIC {
+            Listener::QUIC {
                 addr,
                 timeout,
                 tls_cert_file,
@@ -186,7 +186,7 @@ pub async fn bind_listeners<T: hickory_server::server::RequestHandler>(
                     )
                     .map_err(Error::BindNetListener)?;
             }
-            ListenerSettings::HTTP3 {
+            Listener::HTTP3 {
                 addr,
                 timeout,
                 tls_cert_file,
@@ -221,11 +221,11 @@ pub async fn bind_listeners<T: hickory_server::server::RequestHandler>(
 }
 
 #[must_use]
-pub fn configure_upstreams(upstreams: &[UpstreamSettings]) -> Vec<NameServerConfig> {
+pub fn configure_upstreams(upstreams: &[UpstreamServer]) -> Vec<NameServerConfig> {
     upstreams
         .iter()
         .map(|u| match u {
-            UpstreamSettings::UDP {
+            UpstreamServer::UDP {
                 addr,
                 trust_negative_responses,
             } => {
@@ -233,7 +233,7 @@ pub fn configure_upstreams(upstreams: &[UpstreamSettings]) -> Vec<NameServerConf
                 connection.port = addr.port();
                 NameServerConfig::new(addr.ip(), *trust_negative_responses, vec![connection])
             }
-            UpstreamSettings::TCP {
+            UpstreamServer::TCP {
                 addr,
                 trust_negative_responses,
             } => {
@@ -241,7 +241,7 @@ pub fn configure_upstreams(upstreams: &[UpstreamSettings]) -> Vec<NameServerConf
                 connection.port = addr.port();
                 NameServerConfig::new(addr.ip(), *trust_negative_responses, vec![connection])
             }
-            UpstreamSettings::TLS {
+            UpstreamServer::TLS {
                 addr,
                 trust_negative_responses,
                 hostname,
@@ -250,7 +250,7 @@ pub fn configure_upstreams(upstreams: &[UpstreamSettings]) -> Vec<NameServerConf
                 connection.port = addr.port();
                 NameServerConfig::new(addr.ip(), *trust_negative_responses, vec![connection])
             }
-            UpstreamSettings::HTTPS {
+            UpstreamServer::HTTPS {
                 addr,
                 trust_negative_responses,
                 hostname,
@@ -263,7 +263,7 @@ pub fn configure_upstreams(upstreams: &[UpstreamSettings]) -> Vec<NameServerConf
                 connection.port = addr.port();
                 NameServerConfig::new(addr.ip(), *trust_negative_responses, vec![connection])
             }
-            UpstreamSettings::QUIC {
+            UpstreamServer::QUIC {
                 addr,
                 trust_negative_responses,
                 hostname,
@@ -272,7 +272,7 @@ pub fn configure_upstreams(upstreams: &[UpstreamSettings]) -> Vec<NameServerConf
                 connection.port = addr.port();
                 NameServerConfig::new(addr.ip(), *trust_negative_responses, vec![connection])
             }
-            UpstreamSettings::HTTP3 {
+            UpstreamServer::HTTP3 {
                 addr,
                 trust_negative_responses,
                 hostname,
